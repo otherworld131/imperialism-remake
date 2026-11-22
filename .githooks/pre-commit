@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Enforces the CLAUDE.md "Code quality" rules (fmt + clippy, zero warnings).
+# `cargo test` is deliberately excluded: it is slow and has a known failing test.
+# Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+
+if ! git diff --cached --name-only | grep -Eq '(\.rs$|(^|/)Cargo\.(toml|lock)$)'; then
+    echo "pre-commit: no Rust/Cargo files staged, skipping fmt and clippy"
+    exit 0
+fi
+
+if ! cargo fmt --all -- --check; then
+    echo "pre-commit: formatting check failed; run 'cargo fmt --all' and re-stage" >&2
+    exit 1
+fi
+
+if ! cargo clippy --workspace --all-targets -- -D warnings; then
+    echo "pre-commit: clippy/build warnings are not allowed; fix them and re-stage" >&2
+    exit 1
+fi
