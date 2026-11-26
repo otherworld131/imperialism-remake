@@ -771,9 +771,9 @@ impl GameState {
         self.transient.events.push(event);
     }
 
-    /// Whether the game is over (turn >= 1915 Q1).
+    /// Whether the active turn is past the final Council election (1915 Q1).
     pub fn is_game_over(&self) -> bool {
-        self.turn.is_game_end() || self.turn > TurnNumber::from_year_quarter(1915, 1)
+        self.turn > TurnNumber::from_year_quarter(1915, 1)
     }
 
     /// Render a `HistoryEvent` as the player-facing string used by the
@@ -2626,10 +2626,10 @@ mod tests {
     }
 
     #[test]
-    fn game_over_at_1915_q1() {
+    fn game_not_over_at_1915_q1() {
         let mut gs = sample_game_state();
         gs.turn = TurnNumber::from_year_quarter(1915, 1);
-        assert!(gs.is_game_over());
+        assert!(!gs.is_game_over());
     }
 
     #[test]
@@ -2741,15 +2741,6 @@ mod tests {
             result.is_none(),
             "Ambiguous partial match should return None"
         );
-    }
-
-    // ── is_game_over boundary ────────────────────────────────
-
-    #[test]
-    fn is_game_over_at_exact_boundary_1915_q1() {
-        let mut gs = sample_game_state();
-        gs.turn = TurnNumber::from_year_quarter(1915, 1);
-        assert!(gs.is_game_over(), "Game should be over at exactly 1915 Q1");
     }
 
     // ── High scores ──────────────────────────────────────────────

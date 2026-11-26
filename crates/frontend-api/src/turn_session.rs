@@ -15,12 +15,15 @@ use domain::types::{Money, NationId};
 /// the player are auto-acknowledged here (the war is already in effect) and
 /// surfaced as notification events instead of actionable proposals.
 ///
-/// Errors if a session is already pending.
+/// Errors if a session is already pending or the campaign has ended.
 pub fn begin_turn(session: &mut Session) -> Result<(), ApiError> {
     if session.pending_turn().is_some() {
         return Err(ApiError::raw(
             r#"{"error":"a turn session is already pending"}"#,
         ));
+    }
+    if session.game().is_game_over() {
+        return Err(ApiError::raw(r#"{"error":"the campaign has ended"}"#));
     }
     let observer = session.observer_mode();
     let human = session.human_nation();
