@@ -18,12 +18,11 @@ fn main() {
     let args = cli::CliArgs::parse();
 
     // Batch mode: runs N games headless, outputs JSON
-    if let Some(n) = args.batch {
-        if n == 0 {
-            eprintln!("Error: --batch requires a positive number.");
-            std::process::exit(1);
+    if args.batch.is_some() || args.batch_manifest.is_some() {
+        if let Err(error) = batch::run_batch(&args) {
+            eprintln!("Batch error: {error}");
+            std::process::exit(2);
         }
-        batch::run_batch(n, args.batch_verbose_cashflow, args.batch_max_turns);
         return;
     }
 

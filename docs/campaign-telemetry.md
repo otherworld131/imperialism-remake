@@ -1,0 +1,67 @@
+# Headless campaign telemetry
+
+```sh
+cargo build --release --bin imperialism
+target/release/imperialism --batch 1 --batch-seed batch_0 --batch-max-turns 20 \
+  --batch-trace smoke.jsonl > smoke-summary.json
+jq .manifest smoke-summary.json > smoke-manifest.json
+target/release/imperialism --batch-manifest smoke-manifest.json > replay-summary.json
+cmp smoke-summary.json replay-summary.json
+```
+
+`--batch N` generates `batch_0` through `batch_(N-1)` unless exactly N
+`--batch-seed` values are supplied. Setup is the native procedural observer
+constructor and personalities derive from the map key, not position in the
+batch. This replaces the old headless-only personality assignment: legacy CLI
+campaigns with the same `batch_N` key aren't necessarily comparable. Record the
+source revision and build alongside the manifest when comparing across builds.
+
+Version 1 manifests record explicit run IDs, map keys, difficulty (native 0–4,
+Normal = 2), dimensions, nation counts, flavor key (empty = derive from map
+key), the native default terrain preset, and a resolved-turn cap (`null` =
+no cap). Replay by passing the extracted manifest, not the whole summary.
+`IMP_NUM_GP` / `IMP_NUM_MN` are only read when constructing a new manifest from
+`--batch`; their effective values are then saved. Repeated map keys are valid
+but run IDs must be unique. A zero cap creates the starting world and resolves
+no turns. If the last allowed turn also ends the campaign, `calendar_end`
+takes precedence over `turn_cap`.
+
+The existing JSON summary remains on stdout; progress and errors go to stderr.
+`winner` and the aggregate `win_rate` are legacy **score-leader** statistics;
+`score_leader` spells this out. `last_council_vote` is the last resolved election
+(if any), and `final_council_winner` is the numeric winner from an actually
+resolved final vote, otherwise null. A leader in a capped run is not a winner
+of the campaign. Interim elections are recorded, not an additional runner stop
+condition. `end` records resolved count, last resolved calendar or null, next
+calendar, reason, and the engine's game-over flag.
+
+## Stream format (v1)
+
+`--batch-trace PATH` opens a **new** file (will not overwrite) and writes
+newline-delimited JSON incrementally. A run begins with `start`, has zero or
+more `turn` records, and ends with `end`. Each record has `version`, `kind`,
+`run_id`, `seed`, and `data`. Only runs with an `end` record should be treated
+as complete. The writer uses bounded I/O buffering; it does not accumulate turns.
+
+- `start`: manifest, opening calendar, Great Power identities and assigned
+  personalities (`powers`), and all nation IDs/names (`nations`).
+- `turn`: `comparison` preserves the archived probe's fields, including its
+  dollar-denominated `cash`, ordered owner-pair changes, and count of trade
+  transactions (not quantity). `turn/year/q` describe the turn actually
+  resolved. `naval_battles` gives participants, winner side and losses in ships.
+- `end`: same end calendar/reason and separate Council and score results as
+  the summary.
+
+`tools/campaign_replay.py` builds manifests from archived `seeds.json` or
+records explicitly drawn fresh keys, and checks every captured probe field on
+every turn. Pass the directory with the extracted baseline archive.
+
+```sh
+python3 tools/campaign_replay.py manifest --seeds "$baseline/seeds.json" --cap 400 > manifest.json
+target/release/imperialism --batch-manifest manifest.json --batch-trace replay.jsonl > replay.json
+python3 tools/campaign_replay.py compare "$baseline" replay.jsonl > parity.jsonl
+```
+
+After the final-Council boundary fix use a cap of 401, and check with
+`compare --after-fix`: it verifies turns 1–400 against the old probe and checks
+the additional resolved 1915 Q1 final vote separately.

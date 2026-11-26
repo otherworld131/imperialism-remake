@@ -1,9 +1,11 @@
 use clap::Parser;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "imperialism",
-    about = "Imperialism Remake — a turn-based grand strategy game"
+    about = "Imperialism Remake — a turn-based grand strategy game",
+    group(clap::ArgGroup::new("batch_mode").args(["batch", "batch_manifest"]))
 )]
 pub(crate) struct CliArgs {
     /// Map key for world generation
@@ -13,8 +15,20 @@ pub(crate) struct CliArgs {
     pub nation_index: Option<usize>,
 
     /// Run N headless AI-only games and output JSON report
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["batch_manifest", "map_key", "scenario", "load", "dump_transport"])]
     pub batch: Option<u32>,
+
+    /// Replay all entries in a versioned batch manifest, ignoring IMP_NUM_GP/MN.
+    #[arg(long, conflicts_with_all = ["map_key", "scenario", "load", "dump_transport", "batch_max_turns"])]
+    pub batch_manifest: Option<PathBuf>,
+
+    /// Explicit map key (repeat once per game); otherwise batch_0, batch_1, …
+    #[arg(long, requires = "batch", value_name = "KEY")]
+    pub batch_seed: Vec<String>,
+
+    /// Stream campaign JSONL to a new file; keep the batch summary on stdout.
+    #[arg(long, requires = "batch_mode", value_name = "PATH")]
+    pub batch_trace: Option<PathBuf>,
 
     /// Load a scenario by ID
     #[arg(long)]
@@ -28,12 +42,12 @@ pub(crate) struct CliArgs {
     /// the JSON report. Default is cumulative year-snapshot totals only;
     /// this flag switches to a firehose that records income/expense by
     /// source/sink for every turn. Expect output size to grow ~15x per game.
-    #[arg(long)]
+    #[arg(long, requires = "batch_mode")]
     pub batch_verbose_cashflow: bool,
 
     /// In batch mode, stop each game after this many turns instead of
     /// running to 1915 game-over. Useful for fast smoke tests.
-    #[arg(long)]
+    #[arg(long, requires = "batch")]
     pub batch_max_turns: Option<u32>,
 
     /// Load a save file from saves/ at startup instead of starting a new game.

@@ -1,38 +1,66 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+mod manifest;
+mod trace;
 
-use ::infrastructure::data_loader::load_embedded_game_data;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{self, Write};
+
 use domain::economy::buildings::{Building, BuildingType};
-use domain::game_state::{
-    GameState, new_game_with_seed_and_data, new_game_with_seed_and_data_and_config,
-};
+use domain::game_state::GameState;
 use domain::hex::HexCoord;
 use domain::map::infrastructure;
 use domain::nation::Nation;
 use domain::turn::{calculate_score, process_turn};
 use domain::types::*;
+use serde_json::{Value, json};
+
+use crate::cli::CliArgs;
+use manifest::Manifest;
+use trace::{Calendar, Trace};
 
 // ── Batch mode data structures ───────────────────────────────────
 
 #[derive(serde::Serialize)]
 pub(crate) struct BatchReport {
-    num_games: u32,
+    num_games: usize,
     difficulty: String,
+    manifest: Manifest,
     games: Vec<GameReport>,
     aggregate: AggregateReport,
 }
 
 #[derive(serde::Serialize)]
 pub(crate) struct GameReport {
+    run_id: String,
     seed: String,
     personalities: BTreeMap<String, String>,
     snapshots: BTreeMap<u32, BTreeMap<String, NationSnapshot>>,
     final_scores: BTreeMap<String, u32>,
     wars_declared: BTreeMap<String, u32>,
     winner: Option<String>,
+    score_leader: Option<String>,
+    last_council_vote: Option<Value>,
+    final_council_winner: Option<u32>,
+    end: RunEnd,
     /// Populated only when `--batch-verbose-cashflow` is set. Per-turn cash
     /// income/expense breakdown for every GP, keyed by turn number.
     #[serde(skip_serializing_if = "Option::is_none")]
     per_turn_cash_flow: Option<Vec<PerTurnCashFlowEntry>>,
+}
+
+#[derive(serde::Serialize)]
+struct RunEnd {
+    resolved_turns: u32,
+    last_resolved: Option<Calendar>,
+    next_turn: Calendar,
+    reason: StopReason,
+    game_over: bool,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+enum StopReason {
+    TurnCap,
+    CalendarEnd,
 }
 
 #[derive(serde::Serialize)]
@@ -330,15 +358,15 @@ fn take_snapshot(
     snapshots
 }
 
-fn get_war_pairs(game: &GameState) -> HashSet<(NationId, NationId)> {
-    let mut pairs = HashSet::new();
+fn get_war_pairs(game: &GameState) -> BTreeSet<(u32, u32)> {
+    let mut pairs = BTreeSet::new();
     for a in &game.world.nations {
         for b in &game.world.nations {
             if a.id.0 < b.id.0
                 && let Some(rel) = game.world.diplomacy.get_relation(a.id, b.id)
                 && rel.at_war
             {
-                pairs.insert((a.id, b.id));
+                pairs.insert((a.id.0, b.id.0));
             }
         }
     }
@@ -401,68 +429,37 @@ fn compute_aggregate(games: &[GameReport]) -> AggregateReport {
 
 // ── Batch run ────────────────────────────────────────────────────
 
-pub(crate) fn run_batch(n: u32, verbose_cashflow: bool, max_turns: Option<u32>) {
-    let ai_debug = std::env::args().any(|a| a == "--ai-debug");
+pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let manifest = Manifest::from_args(args)?;
+    let mut trace = args.batch_trace.as_deref().map(Trace::create).transpose()?;
+    let verbose_cashflow = args.batch_verbose_cashflow;
+    let n = manifest.runs.len();
     let snapshot_years: &[u32] = &[1815, 1830, 1845, 1860, 1875, 1890, 1915];
-    let mut games_data: Vec<GameReport> = Vec::with_capacity(n as usize);
+    let mut games_data: Vec<GameReport> = Vec::with_capacity(n);
 
-    // Debug knobs: `IMP_NUM_GP` / `IMP_NUM_MN` override the default nation
-    // counts so a single-GP focused trace can be set up without touching the
-    // CLI surface. Defaults match the standard game when unset.
-    let override_gp: Option<usize> = std::env::var("IMP_NUM_GP")
-        .ok()
-        .and_then(|s| s.parse().ok());
-    let override_mn: Option<usize> = std::env::var("IMP_NUM_MN")
-        .ok()
-        .and_then(|s| s.parse().ok());
-
-    for game_idx in 0..n {
-        let map_key = format!("batch_{}", game_idx);
-        let personality_seed = game_idx as u64 * 6_364_136_223_846_793_005 + 1;
-        let mut game = if override_gp.is_some() || override_mn.is_some() {
-            let mut cfg = domain::map::MapGenConfig::default();
-            if let Some(gp) = override_gp {
-                cfg.num_great_powers = gp;
-            }
-            if let Some(mn) = override_mn {
-                cfg.num_minor_nations = mn;
-            }
-            new_game_with_seed_and_data_and_config(
-                &map_key,
-                Difficulty::Normal,
-                0,
-                personality_seed,
-                load_embedded_game_data(),
-                cfg,
-            )
-        } else {
-            new_game_with_seed_and_data(
-                &map_key,
-                Difficulty::Normal,
-                0,
-                personality_seed,
-                load_embedded_game_data(),
-            )
-        };
-        frontend_api::flavor::apply_flavor(&mut game, "");
-        // Batch mode: promote the human slot to fully AI-managed so every GP
-        // develops. Without this the slot-0 nation has no personality and is
-        // skipped by `run_ai_turns`, so it never grows its army/infra.
-        let human_id = game.human_player_nation;
-        if let Some(nation) = game.get_nation_mut(human_id)
-            && nation.diplomacy.ai_personality.is_none()
-        {
-            let extra =
-                domain::ai::common::random_personalities(personality_seed ^ 0xDEAD_BEEF, 1)[0];
-            nation.diplomacy.ai_personality = Some(extra);
-            let count = domain::ai::priority_target_count(&game.game_data.game_config, extra);
-            let targets = domain::ai::pick_priority_minor_targets(&game, human_id, count, &[]);
-            if let Some(nation) = game.get_nation_mut(human_id) {
-                nation.diplomacy.ai_priority_state.priority_minor_targets = targets;
-            }
+    for (game_idx, run) in manifest.runs.iter().enumerate() {
+        let mut game = manifest.start(run, args.ai_debug);
+        if let Some(trace) = &mut trace {
+            let powers: Vec<_> = game
+                .great_powers()
+                .iter()
+                .map(|n| (n.id.0, &n.name, format!("{:?}", n.diplomacy.ai_personality)))
+                .collect();
+            let nations: Vec<_> = game
+                .world
+                .nations
+                .iter()
+                .map(|n| (n.id.0, &n.name))
+                .collect();
+            trace.write(
+                "start",
+                run,
+                json!({
+                    "manifest": manifest, "powers": powers, "nations": nations,
+                    "start_turn": Calendar::from(game.turn),
+                }),
+            )?;
         }
-        game.observer_mode = true;
-        game.ai_debug = ai_debug;
 
         // Record personality assignments
         let mut personalities = BTreeMap::new();
@@ -488,11 +485,16 @@ pub(crate) fn run_batch(n: u32, verbose_cashflow: bool, max_turns: Option<u32>) 
         // Per-turn cash-flow firehose (only recorded when verbose flag is set).
         let mut per_turn_cash_flow: Vec<PerTurnCashFlowEntry> = Vec::new();
 
-        while !game.is_game_over() {
-            if let Some(limit) = max_turns
-                && game.turn.0 >= limit
-            {
-                break;
+        let mut resolved_turns = 0;
+        let mut last_resolved = None;
+        let mut last_council_vote = None;
+        let mut final_council_winner = None;
+        let reason = loop {
+            if game.is_game_over() {
+                break StopReason::CalendarEnd;
+            }
+            if manifest.max_turns == Some(resolved_turns) {
+                break StopReason::TurnCap;
             }
             let year = game.turn.year();
             let quarter = game.turn.quarter();
@@ -505,10 +507,20 @@ pub(crate) fn run_batch(n: u32, verbose_cashflow: bool, max_turns: Option<u32>) 
             // Record current war state before processing
             let current_wars = get_war_pairs(&game);
 
-            if !game.observer_mode {
-                auto_manage_human(&mut game);
-            }
+            let owners = trace
+                .as_ref()
+                .map(|_| game.world.provinces.iter().map(|p| p.owner).collect());
             let report = process_turn(&mut game);
+            resolved_turns += 1;
+            last_resolved = Some(report.turn.into());
+            if let Some(vote) = &report.council_vote {
+                last_council_vote = Some(
+                    json!({"calendar": Calendar::from(report.turn), "result": trace::council(&report)}),
+                );
+                if vote.is_final {
+                    final_council_winner = vote.winner.map(|id| id.0);
+                }
+            }
 
             if verbose_cashflow {
                 let mut by_nation: BTreeMap<String, NationCashFlowSnapshot> = BTreeMap::new();
@@ -550,17 +562,23 @@ pub(crate) fn run_batch(n: u32, verbose_cashflow: bool, max_turns: Option<u32>) 
 
             // Detect new wars
             let new_wars = get_war_pairs(&game);
+            if let (Some(trace), Some(owners)) = (&mut trace, owners) {
+                trace.write("turn", run, json!({
+                    "comparison": trace::comparison(&game, &report, owners, &current_wars, &new_wars),
+                    "naval_battles": trace::naval(&report),
+                }))?;
+            }
             for pair in &new_wars {
                 if !current_wars.contains(pair) {
-                    if let Some(n) = game.get_nation(pair.0) {
+                    if let Some(n) = game.get_nation(NationId(pair.0)) {
                         *wars_declared.entry(n.name.clone()).or_insert(0) += 1;
                     }
-                    if let Some(n) = game.get_nation(pair.1) {
+                    if let Some(n) = game.get_nation(NationId(pair.1)) {
                         *wars_declared.entry(n.name.clone()).or_insert(0) += 1;
                     }
                 }
             }
-        }
+        };
 
         // Final snapshot
         let final_year = game.turn.year();
@@ -573,25 +591,51 @@ pub(crate) fn run_batch(n: u32, verbose_cashflow: bool, max_turns: Option<u32>) 
         for nation in game.great_powers() {
             let score = calculate_score(nation, &game.game_data);
             final_scores.insert(nation.name.clone(), score.total);
-            if score.total > best_score {
+            if best_name.is_none() || score.total > best_score {
                 best_score = score.total;
                 best_name = Some(nation.name.clone());
             }
         }
 
-        games_data.push(GameReport {
-            seed: map_key,
+        let end = RunEnd {
+            resolved_turns,
+            last_resolved,
+            next_turn: game.turn.into(),
+            reason,
+            game_over: game.is_game_over(),
+        };
+        let game_report = GameReport {
+            run_id: run.id.clone(),
+            seed: run.seed.clone(),
             personalities,
             snapshots,
             final_scores,
             wars_declared,
-            winner: best_name,
+            winner: best_name.clone(),
+            score_leader: best_name,
+            last_council_vote,
+            final_council_winner,
+            end,
             per_turn_cash_flow: if verbose_cashflow {
                 Some(per_turn_cash_flow)
             } else {
                 None
             },
-        });
+        };
+        if let Some(trace) = &mut trace {
+            trace.write(
+                "end",
+                run,
+                json!({
+                    "end": game_report.end,
+                    "final_council_winner": game_report.final_council_winner,
+                    "score_leader": game_report.score_leader,
+                    "last_council_vote": game_report.last_council_vote,
+                }),
+            )?;
+            trace.flush()?;
+        }
+        games_data.push(game_report);
 
         eprintln!(
             "Game {}/{} complete ({})",
@@ -606,18 +650,17 @@ pub(crate) fn run_batch(n: u32, verbose_cashflow: bool, max_turns: Option<u32>) 
 
     let report = BatchReport {
         num_games: n,
-        difficulty: "Normal".to_string(),
+        difficulty: manifest.difficulty(),
+        manifest,
         games: games_data,
         aggregate,
     };
 
-    match serde_json::to_string_pretty(&report) {
-        Ok(json) => println!("{}", json),
-        Err(e) => {
-            eprintln!("Error serializing batch report: {}", e);
-            std::process::exit(2);
-        }
-    }
+    let mut stdout = io::BufWriter::new(io::stdout().lock());
+    serde_json::to_writer_pretty(&mut stdout, &report)?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
 }
 
 // ── Auto management ──────────────────────────────────────────────
