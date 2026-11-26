@@ -49,6 +49,11 @@ as complete. The writer uses bounded I/O buffering; it does not accumulate turns
   dollar-denominated `cash`, ordered owner-pair changes, and count of trade
   transactions (not quantity). `turn/year/q` describe the turn actually
   resolved. `naval_battles` gives participants, winner side and losses in ships.
+  `economy` reports the market book, trades, stockpile endpoints/flows and
+  industry capacity/output; quantities are units and quotes are cents per unit.
+  `diplomacy` reports typed events, net relation/treaty changes, observed
+  pending-offer diffs and Council details. The two diplomatic event streams can
+  overlap; neither missing typed history nor a removed offer proves an outcome.
 - `end`: same end calendar/reason and separate Council and score results as
   the summary.
 
@@ -65,3 +70,31 @@ python3 tools/campaign_replay.py compare "$baseline" replay.jsonl > parity.jsonl
 After the final-Council boundary fix use a cap of 401, and check with
 `compare --after-fix`: it verifies turns 1–400 against the old probe and checks
 the additional resolved 1915 Q1 final vote separately.
+
+## Cohort analysis
+
+Run `python3 tools/campaign_metrics.py replay.jsonl --prefix random-` on the
+post-fix replay and `--prefix fresh-` on a separately drawn cohort. Draw and
+save the fresh manifest before starting any games:
+
+```sh
+python3 tools/campaign_replay.py manifest --fresh 8 --cap 401 > fresh-manifest.json
+target/release/imperialism --batch-manifest fresh-manifest.json --batch-trace fresh.jsonl > fresh-summary.json
+python3 tools/campaign_metrics.py fresh.jsonl --prefix fresh- > fresh-metrics.json
+```
+
+The reporter computes per-campaign metrics on turns 1–400 and presents the
+median, available sample count, and named minimum/maximum across campaigns.
+Use turns 1–400 for a common economic and diplomatic window, and evaluate
+the final Council election separately on turn 401. Do not pool fixed repeats
+with the random draws. Book fill rates use summed sold/demand and sold/supply
+on observed market ticks; they do not measure unobserved AI demand. Price
+movement is mean absolute open-to-close change relative to a positive opening
+quote. Stockouts are zero closing inventory, not necessarily unmet demand;
+recovery is the next positive closing inventory and unrecovered spells are
+censored. Capacity and gross output cover mapped production buildings and are
+reported separately, not as utilization. Partner concentration is measured on
+executed units using the top directed pair share and the sum of squared pair
+shares (HHI). Treaty shifts are net recorded additions/removals rather than
+proof of intentional treaty breaks. Council margins use the top-two difference
+as a share of all governors, not only votes cast.

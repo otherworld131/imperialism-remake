@@ -1,3 +1,5 @@
+mod diplomacy_telemetry;
+mod economy_telemetry;
 mod manifest;
 mod trace;
 
@@ -510,6 +512,12 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
             let owners = trace
                 .as_ref()
                 .map(|_| game.world.provinces.iter().map(|p| p.owner).collect());
+            let telemetry = trace.as_ref().map(|_| {
+                (
+                    economy_telemetry::Opening::capture(&game),
+                    diplomacy_telemetry::Opening::capture(&game),
+                )
+            });
             let report = process_turn(&mut game);
             resolved_turns += 1;
             last_resolved = Some(report.turn.into());
@@ -562,10 +570,14 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
 
             // Detect new wars
             let new_wars = get_war_pairs(&game);
-            if let (Some(trace), Some(owners)) = (&mut trace, owners) {
+            if let (Some(trace), Some(owners), Some((economy, diplomacy))) =
+                (&mut trace, owners, telemetry)
+            {
                 trace.write("turn", run, json!({
                     "comparison": trace::comparison(&game, &report, owners, &current_wars, &new_wars),
                     "naval_battles": trace::naval(&report),
+                    "economy": economy.finish(&game, &report),
+                    "diplomacy": diplomacy.finish(&game, &report),
                 }))?;
             }
             for pair in &new_wars {

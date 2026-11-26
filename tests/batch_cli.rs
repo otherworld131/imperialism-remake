@@ -81,6 +81,8 @@ fn streamed_trace_and_manifest_replay_preserve_summary() {
         assert_eq!(record["data"]["comparison"]["turn"], index + 1);
         assert_eq!(record["data"]["comparison"]["q"], index + 1);
         assert_eq!(record["data"]["comparison"]["year"], 1815);
+        assert!(record["data"]["economy"]["market"].is_array());
+        assert!(record["data"]["diplomacy"]["report_events"].is_array());
     }
     assert_eq!(records[3]["kind"], "end");
     let end = &records[3]["data"]["end"];
