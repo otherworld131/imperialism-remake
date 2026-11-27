@@ -5727,24 +5727,37 @@ fn resolve_naval_combat(game: &mut GameState, report: &mut TurnReport) {
             .map(|n| n.name.clone())
             .unwrap_or_else(|| "Unknown".to_string());
 
-        // Keep ships outside this zone; replace zone participants with survivors.
-        // attacker_ships_lost is Vec<ShipType> (type info only); use survivor IDs
-        // to determine which ships in the zone lived.
-        let atk_survivor_ids: HashSet<_> = result.attacker_survivors.iter().map(|s| s.id).collect();
-        let def_survivor_ids: HashSet<_> = result.defender_survivors.iter().map(|s| s.id).collect();
-        if let Some(nation) = game.get_nation_mut(attacker_id) {
-            nation
-                .military
-                .warships
-                .retain(|s| s.sea_zone != Some(zone_id) || atk_survivor_ids.contains(&s.id));
-            nation.military.warships_lost += result.attacker_ships_lost.len() as u32;
-        }
-        if let Some(nation) = game.get_nation_mut(defender_id) {
-            nation
-                .military
-                .warships
-                .retain(|s| s.sea_zone != Some(zone_id) || def_survivor_ids.contains(&s.id));
-            nation.military.warships_lost += result.defender_ships_lost.len() as u32;
+        for (nation_id, survivors, losses) in [
+            (
+                attacker_id,
+                &result.attacker_survivors,
+                &result.attacker_ships_lost,
+            ),
+            (
+                defender_id,
+                &result.defender_survivors,
+                &result.defender_ships_lost,
+            ),
+        ] {
+            let Some(nation) = game.get_nation_mut(nation_id) else {
+                continue;
+            };
+            let survivor_hull: HashMap<_, _> = survivors
+                .iter()
+                .map(|ship| (ship.id, ship.hull_remaining))
+                .collect();
+            // Later engagements must start with the hull left by this battle.
+            nation.military.warships.retain_mut(|ship| {
+                if ship.sea_zone != Some(zone_id) {
+                    return true;
+                }
+                let Some(&hull) = survivor_hull.get(&ship.id) else {
+                    return false;
+                };
+                ship.hull_remaining = hull;
+                true
+            });
+            nation.military.warships_lost += losses.len() as u32;
         }
 
         // Add headline
@@ -9723,6 +9736,136 @@ mod tests {
         // Province owner unchanged
         let prov = game.get_province(ProvinceId(2)).unwrap();
         assert_eq!(prov.owner, NationId(2));
+    }
+
+    fn naval_combat_game(nations: u32) -> GameState {
+        use crate::map::UnitId;
+        use crate::map::sea_zones::SeaZoneId;
+        use crate::military::naval::NavalOperation;
+        use crate::military::ships::ShipType;
+
+        let mut game = test_game_state();
+        for id in 2..=nations {
+            game.world.nations.push(Nation::new(
+                NationId(id),
+                format!("Nation {id}"),
+                NationColor::Red,
+                NationType::GreatPower,
+                ProvinceId(1),
+            ));
+        }
+        for nation in &mut game.world.nations {
+            let mut ship = Ship::with_data(
+                UnitId(nation.id.0),
+                ShipType::Frigate,
+                nation.id,
+                &game.game_data,
+            );
+            ship.sea_zone = Some(SeaZoneId(0));
+            ship.operation = Some(NavalOperation::Patrol);
+            nation.military.warships.push(ship);
+        }
+        game
+    }
+
+    #[test]
+    fn naval_combat_persists_damage_until_ships_sink() {
+        use crate::map::UnitId;
+        use crate::map::sea_zones::SeaZoneId;
+        use crate::military::naval::NavalOperation;
+        use crate::military::ships::ShipType;
+
+        let mut game = naval_combat_game(2);
+        let a = NationId(1);
+        let b = NationId(2);
+        let mut off_zone = Ship::with_data(UnitId(10), ShipType::Frigate, a, &game.game_data);
+        off_zone.sea_zone = Some(SeaZoneId(1));
+        let mut undeployed = off_zone.clone();
+        undeployed.id = UnitId(11);
+        undeployed.sea_zone = None;
+        let fleet = &mut game.get_nation_mut(a).unwrap().military.warships;
+        fleet.insert(0, off_zone);
+        fleet.push(undeployed);
+        game.world.diplomacy.declare_war_at(a, b, game.turn);
+
+        let mut report = TurnReport::empty();
+        resolve_naval_combat(&mut game, &mut report);
+        assert!(report.naval_battles.is_empty());
+
+        for expected_hull in [30, 25, 20, 15, 10, 5] {
+            game.advance_turn();
+            let mut report = TurnReport::empty();
+            resolve_naval_combat(&mut game, &mut report);
+            let [battle] = report.naval_battles.as_slice() else {
+                panic!("expected one battle");
+            };
+            assert!(battle.attacker_ships_lost.is_empty());
+            assert!(battle.defender_ships_lost.is_empty());
+            for (nation, index) in [(a, 1), (b, 0)] {
+                let fleet = &game.get_nation(nation).unwrap().military.warships;
+                assert_eq!(fleet[index].id, UnitId(nation.0));
+                assert_eq!(fleet[index].hull_remaining, expected_hull);
+                assert_eq!(fleet[index].sea_zone, Some(SeaZoneId(0)));
+                assert_eq!(fleet[index].operation, Some(NavalOperation::Patrol));
+            }
+        }
+
+        game.advance_turn();
+        let mut report = TurnReport::empty();
+        resolve_naval_combat(&mut game, &mut report);
+        assert_eq!(report.naval_battles.len(), 1);
+        assert_eq!(
+            report.naval_battles[0].attacker_ships_lost,
+            [ShipType::Frigate]
+        );
+        assert_eq!(
+            report.naval_battles[0].defender_ships_lost,
+            [ShipType::Frigate]
+        );
+        let attacker = &game.get_nation(a).unwrap().military;
+        let defender = &game.get_nation(b).unwrap().military;
+        assert_eq!(attacker.warships_lost, 1);
+        assert_eq!(defender.warships_lost, 1);
+        assert!(defender.warships.is_empty());
+        let remaining: Vec<_> = attacker
+            .warships
+            .iter()
+            .map(|ship| (ship.id, ship.sea_zone, ship.hull_remaining))
+            .collect();
+        assert_eq!(
+            remaining,
+            [(UnitId(10), Some(SeaZoneId(1)), 35), (UnitId(11), None, 35)]
+        );
+
+        game.advance_turn();
+        let mut report = TurnReport::empty();
+        resolve_naval_combat(&mut game, &mut report);
+        assert!(report.naval_battles.is_empty());
+    }
+
+    #[test]
+    fn naval_combat_carries_damage_into_later_same_turn_engagement() {
+        let mut game = naval_combat_game(3);
+        let a = NationId(1);
+        let b = NationId(2);
+        let c = NationId(3);
+        game.get_nation_mut(a).unwrap().military.warships[0].hull_remaining = 10;
+        game.world.diplomacy.declare_war(a, b);
+        game.world.diplomacy.declare_war(a, c);
+
+        let mut report = TurnReport::empty();
+        resolve_naval_combat(&mut game, &mut report);
+        let [first, second] = report.naval_battles.as_slice() else {
+            panic!("expected two battles");
+        };
+        assert_eq!(first.defender, b);
+        assert_eq!(first.attacker_survivors[0].hull_remaining, 5);
+        assert_eq!(second.defender, c);
+        assert!(second.attacker_survivors.is_empty());
+        assert_eq!(second.attacker_ships_lost.len(), 1);
+        let attacker = &game.get_nation(a).unwrap().military;
+        assert!(attacker.warships.is_empty());
+        assert_eq!(attacker.warships_lost, 1);
     }
 
     #[test]
