@@ -98,3 +98,32 @@ executed units using the top directed pair share and the sum of squared pair
 shares (HHI). Treaty shifts are net recorded additions/removals rather than
 proof of intentional treaty breaks. Council margins use the top-two difference
 as a share of all governors, not only votes cast.
+
+### Stagnation alerts
+
+```sh
+python3 tools/campaign_metrics.py replay.jsonl --stagnation-quarters 40 > alerts.json
+jq '.runs[] | {seed, stagnation_alerts}' alerts.json
+```
+
+These opt-in diagnostics do not affect the game, cohort metrics, or exit status.
+The threshold is an explicit number of consecutive quarters (40 is a ten-year
+starting point, not a gameplay target). Windows include their start and end.
+
+- **Territory:** no observed province ownership change anywhere. Quiet periods
+  are informational unless at least the configured number of quarters in the
+  spell had an active war. The report counts land and naval battles separately.
+- **War:** an individual pair remains at war without a province transfer
+  between them or a lost ship in an engagement between them. Naval battles
+  with no ships lost do not break the spell. V1 has no pair-level land casualty
+  data, so any land battle conservatively breaks all such spells that quarter.
+- **Resource:** a Great Power's lumber or steel mill has active capacity at
+  both endpoints but reports zero output, and a recipe input (timber, coal, or
+  iron) has zero inventory at both endpoints. Market-wide unmet demand is
+  corroborating evidence, not a nation-specific unfilled order. An unchanged
+  stockpile with ongoing production is not an alert.
+
+Treat alerts as leads for investigation, not proof that the AI is stuck. A war
+can be strategically quiet, and labor, orders, or other bottlenecks can leave a
+mill idle. A spell ending on the last resolved turn is bounded by the trace,
+not evidence that the situation recovered.

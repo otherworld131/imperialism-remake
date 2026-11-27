@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 from campaign_replay import records
+from campaign_stagnation import stagnation_alerts
 
 
 def top_two_margin(vote):
@@ -150,7 +151,7 @@ def summarize(runs):
     return summary
 
 
-def read_campaigns(path):
+def read_campaigns(path, stagnation_quarters=None):
     head = None
     turns = []
     for record in records(path):
@@ -168,7 +169,11 @@ def read_campaigns(path):
             end = record["data"]["end"]
             if [t["comparison"]["turn"] for t in turns] != list(range(1, end["resolved_turns"] + 1)):
                 raise ValueError(f"incomplete turn sequence: {ident}")
-            yield dict(run=ident[0], seed=ident[1], metrics=campaign(head["data"], turns))
+            run = dict(run=ident[0], seed=ident[1], metrics=campaign(head["data"], turns))
+            if stagnation_quarters is not None:
+                gp_ids = {nation[0] for nation in head["data"]["powers"]}
+                run["stagnation_alerts"] = stagnation_alerts(turns, gp_ids, stagnation_quarters)
+            yield run
             head, turns = None, []
         else:
             raise ValueError(f"unexpected record kind: {kind}")
@@ -180,11 +185,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
     parser.add_argument("--prefix", default="", help="include only run IDs with this prefix")
+    parser.add_argument("--stagnation-quarters", type=int, metavar="N",
+                        help="report observed stagnation spells lasting at least N quarters")
     args = parser.parse_args()
-    runs = [run for run in read_campaigns(args.trace) if run["run"].startswith(args.prefix)]
+    if args.stagnation_quarters is not None and args.stagnation_quarters < 1:
+        parser.error("--stagnation-quarters must be positive")
+    runs = [run for run in read_campaigns(args.trace, args.stagnation_quarters)
+            if run["run"].startswith(args.prefix)]
     if not runs:
         parser.error("no matching complete runs")
-    print(json.dumps(dict(runs=runs, cohort=summarize(runs)), indent=2, sort_keys=True))
+    report = dict(runs=runs, cohort=summarize(runs))
+    if args.stagnation_quarters is not None:
+        report["stagnation_min_quarters"] = args.stagnation_quarters
+    print(json.dumps(report, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
