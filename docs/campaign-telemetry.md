@@ -99,6 +99,20 @@ shares (HHI). Treaty shifts are net recorded additions/removals rather than
 proof of intentional treaty breaks. Council margins use the top-two difference
 as a share of all governors, not only votes cast.
 
+### Fight at sea
+
+```sh
+python3 tools/campaign_metrics.py replay.jsonl --min-naval-battles 5 > naval-activity.json
+jq '.runs[] | {seed, naval_activity}' naval-activity.json
+```
+
+Use an explicit minimum of 5 to flag finished campaigns with four or fewer
+naval battles. The check counts all resolved naval battles, including
+zero-sinking encounters and battles on the final Council turn. Capped runs
+show their observed count with status `incomplete_campaign`. Low activity
+is a report-only indicator. The existing fleet-loss metrics give context on
+how much attrition the battles caused.
+
 ### Stagnation alerts
 
 ```sh

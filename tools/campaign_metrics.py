@@ -151,7 +151,7 @@ def summarize(runs):
     return summary
 
 
-def read_campaigns(path, stagnation_quarters=None):
+def read_campaigns(path, stagnation_quarters=None, min_naval_battles=None):
     head = None
     turns = []
     for record in records(path):
@@ -173,6 +173,12 @@ def read_campaigns(path, stagnation_quarters=None):
             if stagnation_quarters is not None:
                 gp_ids = {nation[0] for nation in head["data"]["powers"]}
                 run["stagnation_alerts"] = stagnation_alerts(turns, gp_ids, stagnation_quarters)
+            if min_naval_battles is not None:
+                battles = sum(turn["comparison"]["sea"] for turn in turns)
+                status = "incomplete_campaign"
+                if end["game_over"]:
+                    status = "below_minimum" if battles < min_naval_battles else "meets_minimum"
+                run["naval_activity"] = dict(battles=battles, status=status)
             yield run
             head, turns = None, []
         else:
@@ -187,16 +193,22 @@ def main():
     parser.add_argument("--prefix", default="", help="include only run IDs with this prefix")
     parser.add_argument("--stagnation-quarters", type=int, metavar="N",
                         help="report observed stagnation spells lasting at least N quarters")
+    parser.add_argument("--min-naval-battles", type=int, metavar="N",
+                        help="flag finished campaigns with fewer than N naval battles")
     args = parser.parse_args()
     if args.stagnation_quarters is not None and args.stagnation_quarters < 1:
         parser.error("--stagnation-quarters must be positive")
-    runs = [run for run in read_campaigns(args.trace, args.stagnation_quarters)
+    if args.min_naval_battles is not None and args.min_naval_battles < 1:
+        parser.error("--min-naval-battles must be positive")
+    runs = [run for run in read_campaigns(args.trace, args.stagnation_quarters, args.min_naval_battles)
             if run["run"].startswith(args.prefix)]
     if not runs:
         parser.error("no matching complete runs")
     report = dict(runs=runs, cohort=summarize(runs))
     if args.stagnation_quarters is not None:
         report["stagnation_min_quarters"] = args.stagnation_quarters
+    if args.min_naval_battles is not None:
+        report["min_naval_battles"] = args.min_naval_battles
     print(json.dumps(report, indent=2, sort_keys=True))
 
 
