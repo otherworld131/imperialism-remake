@@ -634,7 +634,11 @@ fn resolve_pending_direct_diplomacy_actions(game: &mut GameState, report: &mut T
                 }
             }
             PendingDiplomacyAction::DeclareWar { from, to } => {
-                if !game.world.diplomacy.is_at_war(from, to) {
+                let participants_hold_territory = [from, to].into_iter().all(|id| {
+                    game.get_nation(id)
+                        .is_some_and(|nation| !nation.province_ids.is_empty())
+                });
+                if participants_hold_territory && !game.world.diplomacy.is_at_war(from, to) {
                     game.world.diplomacy.declare_war_at(from, to, game.turn);
                     report
                         .events
@@ -4899,6 +4903,13 @@ fn apply_end_of_combat_anarchy(game: &mut GameState, report: &mut TurnReport) {
         }
         check_and_apply_anarchy(game, nation_id, report, &mut released_this_sweep);
     }
+    // Anarchy can start several turns before the last province falls. Check
+    // final ownership after the sweep has released any incorporated minors.
+    for nation in &game.world.nations {
+        if nation.province_ids.is_empty() {
+            game.world.diplomacy.end_wars_for_defeated_nation(nation.id);
+        }
+    }
 }
 
 /// Check if a nation just lost its capital province and should enter anarchy.
@@ -5334,7 +5345,19 @@ fn run_pact_defense_cascade(
     attacker_name: &str,
     report: &mut TurnReport,
 ) {
+    if game
+        .get_nation(attacker_id)
+        .is_none_or(|nation| nation.province_ids.is_empty())
+    {
+        return;
+    }
     for (i, &gp_id) in candidates.iter().enumerate() {
+        if game
+            .get_nation(gp_id)
+            .is_none_or(|nation| nation.province_ids.is_empty())
+        {
+            continue;
+        }
         let gp_name = game
             .get_nation(gp_id)
             .map(|n| n.name.clone())
@@ -5466,8 +5489,12 @@ pub fn accept_pact_defense(
     let minor_valid = game
         .get_nation(minor_id)
         .is_some_and(|n| !n.is_great_power() && !n.province_ids.is_empty());
-    if !minor_valid {
-        return; // Minor already conquered/incorporated — stale proposal
+    let belligerents_valid = [protector_id, attacker_id].into_iter().all(|id| {
+        game.get_nation(id)
+            .is_some_and(|nation| !nation.province_ids.is_empty())
+    });
+    if !minor_valid || !belligerents_valid {
+        return;
     }
 
     let protector_name = game
@@ -6203,9 +6230,7 @@ fn incorporate_minor_into_empire(
             .append(&mut transferred_merchants);
     }
 
-    // Card #68: once absorbed, the minor is no longer an independent war
-    // party; any pact-defense dedup entry involving it is stale.
-    game.world.diplomacy.clear_pact_defense_for_nation(minor_id);
+    game.world.diplomacy.end_wars_for_defeated_nation(minor_id);
 
     report
         .events
@@ -10370,6 +10395,9 @@ mod tests {
             stockpile_flows: StockpileFlowTracking::default(),
         };
 
+        game.world
+            .diplomacy
+            .declare_war_at(NationId(2), NationId(3), game.turn);
         trigger_pact_defense(&mut game, NationId(3), NationId(2), &mut report);
 
         // PactHolder (AI) should strategically accept and be at war with Attacker
@@ -10380,6 +10408,7 @@ mod tests {
                 .is_some_and(|r| r.at_war),
             "PactHolder should declare war on attacker after strategic evaluation"
         );
+        assert!(!game.world.diplomacy.is_at_war(NationId(2), NationId(3)));
 
         // Minor should be incorporated into PactHolder's empire
         let minor_provinces = game
@@ -16067,6 +16096,95 @@ mod tests {
                 .is_in_anarchy,
             "nation without its capital at end of combat must enter anarchy"
         );
+    }
+
+    #[test]
+    fn wars_end_only_after_anarchic_nation_loses_its_last_province() {
+        let mut game = crate::game_state::new_game("defeated_wars", Difficulty::Normal, 0);
+        let powers = game.great_powers();
+        let (defeated, captor, enemy, neutral) =
+            (powers[0].id, powers[1].id, powers[2].id, powers[3].id);
+        let capital = powers[0].capital_province_id;
+        let dip = &mut game.world.diplomacy;
+        dip.declare_war_at(captor, defeated, game.turn);
+        dip.declare_war_at(enemy, defeated, game.turn);
+        dip.declare_war_at(enemy, neutral, game.turn);
+        dip.propose_alliance(captor, neutral).unwrap();
+        game.get_province_mut(capital).unwrap().owner = captor;
+        game.get_nation_mut(captor).unwrap().add_province(capital);
+        game.get_nation_mut(defeated)
+            .unwrap()
+            .province_ids
+            .retain(|&id| id != capital);
+        let mut report = TurnReport::empty();
+        apply_end_of_combat_anarchy(&mut game, &mut report);
+        assert!(game.get_nation(defeated).unwrap().diplomacy.is_in_anarchy);
+        assert!(game.world.diplomacy.is_at_war(captor, defeated));
+        assert!(game.world.diplomacy.is_at_war(enemy, defeated));
+
+        let remaining = std::mem::take(&mut game.get_nation_mut(defeated).unwrap().province_ids);
+        for id in remaining {
+            game.get_province_mut(id).unwrap().owner = captor;
+            game.get_nation_mut(captor).unwrap().add_province(id);
+        }
+        let minor = game.minor_nations()[0].id;
+        let dip = &mut game.world.diplomacy;
+        dip.propose_peace(captor, defeated, game.turn).unwrap();
+        dip.mark_pact_defense_requested(defeated, minor);
+        dip.pending_proposals
+            .push(crate::diplomacy::DiplomaticProposal {
+                from: minor,
+                to: neutral,
+                proposal_type: crate::events::TreatyType::PactDefenseRequest,
+                turn_proposed: game.turn,
+                attacker: Some(defeated),
+                cascade_remaining: None,
+            });
+        apply_end_of_combat_anarchy(&mut game, &mut report);
+
+        let dip = &mut game.world.diplomacy;
+        for opponent in [captor, enemy] {
+            let rel = dip.get_relation(opponent, defeated).unwrap();
+            assert!(!rel.at_war);
+            assert_eq!(rel.turn_war_declared, None);
+            assert_eq!(rel.score, -100);
+        }
+        assert!(dip.pending_proposals.is_empty());
+        assert!(!dip.is_pact_defense_requested(defeated, minor));
+        assert!(dip.finalize_pending_separate_peace_breaks().is_empty());
+        assert!(dip.has_treaty(captor, neutral, crate::events::TreatyType::Alliance));
+        assert_eq!(dip.get_standing(captor), 100);
+        assert!(dip.is_at_war(enemy, neutral));
+        assert!(!dip.is_at_war_with_anyone(captor));
+    }
+
+    #[test]
+    fn stale_orders_cannot_declare_war_on_a_defeated_nation() {
+        let mut game = crate::game_state::new_game("defeated_orders", Difficulty::Normal, 0);
+        let powers = game.great_powers();
+        let (protector, defeated) = (powers[0].id, powers[1].id);
+        let minor = game.minor_nations()[0].id;
+        game.get_nation_mut(defeated).unwrap().province_ids.clear();
+        game.transient
+            .pending_diplomacy_actions
+            .push(PendingDiplomacyAction::DeclareWar {
+                from: protector,
+                to: defeated,
+            });
+
+        let mut report = TurnReport::empty();
+        resolve_pending_direct_diplomacy_actions(&mut game, &mut report);
+        accept_pact_defense(&mut game, protector, defeated, minor, &mut report);
+        assert!(!game.world.diplomacy.is_at_war(protector, defeated));
+        assert!(
+            game.get_nation(minor)
+                .unwrap()
+                .diplomacy
+                .integrated_by
+                .is_none()
+        );
+        assert!(report.events.is_empty());
+        assert!(game.archive.history.is_empty());
     }
 
     #[test]

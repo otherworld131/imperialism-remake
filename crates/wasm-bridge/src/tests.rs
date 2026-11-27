@@ -2172,6 +2172,41 @@ fn political_snapshot_uses_archived_state_not_live_state() {
     );
 }
 
+#[test]
+fn wasm_accept_pact_defense_ends_only_the_minors_war() {
+    let mut game = new_game("default", Difficulty::Normal, 0);
+    let protector = game.human_player_nation;
+    let attacker = game
+        .great_powers()
+        .iter()
+        .find(|n| n.id != protector)
+        .unwrap()
+        .id;
+    let minor = game.minor_nations()[0].id;
+    game.world.diplomacy.declare_war(attacker, minor);
+    game.world
+        .diplomacy
+        .pending_proposals
+        .push(DiplomaticProposal {
+            from: minor,
+            to: protector,
+            proposal_type: TreatyType::PactDefenseRequest,
+            turn_proposed: game.turn,
+            attacker: Some(attacker),
+            cascade_remaining: None,
+        });
+
+    let after_json = wasm_accept_proposal(&serialize_game(&game), protector.0, 0);
+    let after = game_from_json(&after_json).expect("accepted game must round-trip");
+    assert_eq!(
+        after.get_nation(minor).unwrap().diplomacy.integrated_by,
+        Some(protector)
+    );
+    assert!(!after.world.diplomacy.is_at_war(attacker, minor));
+    assert!(after.world.diplomacy.is_at_war(attacker, protector));
+    assert!(after.world.diplomacy.pending_proposals.is_empty());
+}
+
 // ── Pact-defense cascade continuation through wasm round-trip ───────
 //
 // Card #69: when the human rejects a PactDefenseRequest, the cascade
@@ -2381,6 +2416,12 @@ fn wasm_accept_request_to_join_empire_incorporates_minor() {
         .find(|n| !n.is_great_power() && !n.province_ids.is_empty())
         .expect("test map must have a minor")
         .id;
+    let unrelated = game
+        .great_powers()
+        .iter()
+        .find(|n| n.id != human)
+        .unwrap()
+        .id;
     let minor_provinces_before: Vec<ProvinceId> = game
         .get_nation(minor_id)
         .map(|n| n.province_ids.clone())
@@ -2398,6 +2439,17 @@ fn wasm_accept_request_to_join_empire_incorporates_minor() {
             attacker: None,
             cascade_remaining: None,
         });
+    game.world
+        .diplomacy
+        .pending_proposals
+        .push(DiplomaticProposal {
+            from: unrelated,
+            to: human,
+            proposal_type: TreatyType::Alliance,
+            turn_proposed: game.turn,
+            attacker: None,
+            cascade_remaining: None,
+        });
 
     let after_json = wasm_accept_proposal(&serialize_game(&game), human.0, 0);
     assert!(
@@ -2406,6 +2458,9 @@ fn wasm_accept_request_to_join_empire_incorporates_minor() {
         after_json
     );
     let after = game_from_json(&after_json).expect("round-trip");
+    let remaining = &after.world.diplomacy.pending_proposals;
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].from, unrelated);
 
     assert!(
         after

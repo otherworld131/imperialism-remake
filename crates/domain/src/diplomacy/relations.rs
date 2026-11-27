@@ -247,6 +247,21 @@ impl DiplomacyState {
             .retain(|&(att, min)| att != nation && min != nation);
     }
 
+    /// Close conflicts when a nation ceases to hold territory. No party
+    /// negotiated peace, so separate-peace penalties do not apply.
+    pub(crate) fn end_wars_for_defeated_nation(&mut self, nation: NationId) {
+        for relation in self.relations.values_mut() {
+            if relation.nation_a == nation || relation.nation_b == nation {
+                relation.at_war = false;
+                relation.turn_war_declared = None;
+            }
+        }
+        self.clear_pact_defense_for_nation(nation);
+        self.pending_proposals.retain(|proposal| {
+            proposal.from != nation && proposal.to != nation && proposal.attacker != Some(nation)
+        });
+    }
+
     /// Initialize relations between all Great Power pairs with embassies already established.
     pub fn initialize_great_powers(&mut self, gp_ids: &[NationId]) {
         for (i, &a) in gp_ids.iter().enumerate() {

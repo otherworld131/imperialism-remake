@@ -764,22 +764,20 @@ pub fn accept_proposal(
             game.world.diplomacy.queue_peace(proposal.from, proposal.to);
         }
         TreatyType::PactDefenseRequest => {
-            if let Some(attacker_id) = proposal.attacker {
-                let mut report = domain::turn::TurnReport::empty();
-                domain::turn::accept_pact_defense(
-                    game,
-                    nid,
-                    attacker_id,
-                    proposal.from,
-                    &mut report,
-                );
-            } else {
+            let Some(attacker_id) = proposal.attacker else {
                 return Err(ApiError::raw("{\"error\":\"missing attacker context\"}"));
-            }
+            };
+            // Incorporation can prune other pending proposals.
+            game.world.diplomacy.pending_proposals.remove(idx);
+            let mut report = domain::turn::TurnReport::empty();
+            domain::turn::accept_pact_defense(game, nid, attacker_id, proposal.from, &mut report);
+            return Ok(());
         }
         TreatyType::RequestToJoinEmpire => {
+            game.world.diplomacy.pending_proposals.remove(idx);
             let mut report = domain::turn::TurnReport::empty();
             domain::turn::accept_request_to_join_empire(game, nid, proposal.from, &mut report);
+            return Ok(());
         }
         TreatyType::WarDeclaration => {
             // War-declaration modal is notification-only. The war is already

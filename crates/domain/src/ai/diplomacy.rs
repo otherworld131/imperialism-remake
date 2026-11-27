@@ -118,65 +118,6 @@ pub fn ai_manage_diplomacy(
     nation_id: NationId,
     actions: &mut Vec<super::AiAction>,
 ) {
-    // Auto-make peace with any nation that has 0 provinces left.
-    // There is nothing left to fight over, so continuing a war is pointless.
-    {
-        let war_targets: Vec<NationId> = game
-            .world
-            .nations
-            .iter()
-            .filter(|n| {
-                n.id != nation_id
-                    && !n.diplomacy.is_in_anarchy
-                    && n.province_ids.is_empty()
-                    && game
-                        .world
-                        .diplomacy
-                        .get_relation(nation_id, n.id)
-                        .is_some_and(|r| r.at_war)
-            })
-            .map(|n| n.id)
-            .collect();
-
-        for target_id in war_targets {
-            // Skip peace if we have pending attacks against provinces owned by this nation
-            let has_pending_attack =
-                game.transient
-                    .pending_attacks
-                    .iter()
-                    .any(|(attacker, prov_id)| {
-                        *attacker == nation_id
-                            && game
-                                .get_province(*prov_id)
-                                .is_some_and(|p| p.owner == target_id)
-                    });
-            if has_pending_attack {
-                continue;
-            }
-            game.world.diplomacy.queue_peace(nation_id, target_id);
-            let nation_name = game
-                .get_nation(nation_id)
-                .map(|n| n.name.clone())
-                .unwrap_or_default();
-            let target_name = game
-                .get_nation(target_id)
-                .map(|n| n.name.clone())
-                .unwrap_or_default();
-            actions.push(super::AiAction {
-                text: format!(
-                    "{} made peace with {} (no provinces remaining)",
-                    nation_name, target_name
-                ),
-                reason: format!(
-                    "{} has 0 provinces left; nothing to fight over",
-                    target_name
-                ),
-                is_non_action: false,
-                nation_id,
-            });
-        }
-    }
-
     let personality = get_personality(game, nation_id);
     let turn_number = game.turn.0;
 
