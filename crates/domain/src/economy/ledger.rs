@@ -408,6 +408,8 @@ pub enum ResourceOut {
     FoodProcessedInput,
     /// Sent out via trade sales.
     TradeExport,
+    /// Absorbed by civilian demand in a former minor market.
+    MinorMarketConsumption,
     /// Consumed by immigration (canned food + clothing + furniture).
     ImmigrationConsumed,
     /// Consumed by AI construction/build paths (mill expansion, freight cars,
@@ -426,6 +428,7 @@ impl ResourceOut {
             Self::FactoryConsumed => "Factory consumed",
             Self::FoodProcessedInput => "Food processing",
             Self::TradeExport => "Trade export",
+            Self::MinorMarketConsumption => "Minor market consumption",
             Self::ImmigrationConsumed => "Immigration consumed",
             Self::ConstructionConsumed => "Construction consumed",
         }
@@ -443,6 +446,7 @@ impl ResourceOut {
             | Self::FactoryConsumed
             | Self::FoodProcessedInput
             | Self::ImmigrationConsumed
+            | Self::MinorMarketConsumption
             | Self::ConstructionConsumed => FlowCategory::Consumption,
         }
     }

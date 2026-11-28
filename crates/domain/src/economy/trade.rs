@@ -187,6 +187,22 @@ pub fn resolve_trades_with_preference(
     relationship_scores: &std::collections::HashMap<(NationId, NationId), i32>,
     subsidies: &std::collections::HashMap<(NationId, NationId), Money>,
 ) -> Vec<TradeTransaction> {
+    match_trade_offers(
+        &mut offers.to_vec(),
+        bids,
+        relationship_scores,
+        subsidies,
+        |_, _| true,
+    )
+}
+
+pub(crate) fn match_trade_offers(
+    offers: &mut [TradeOffer],
+    bids: &[TradeBid],
+    relationship_scores: &std::collections::HashMap<(NationId, NationId), i32>,
+    subsidies: &std::collections::HashMap<(NationId, NationId), Money>,
+    eligible: impl Fn(NationId, NationId) -> bool,
+) -> Vec<TradeTransaction> {
     let mut transactions = Vec::new();
 
     // Track remaining quantity wanted for each bid.
@@ -217,9 +233,8 @@ pub fn resolve_trades_with_preference(
     });
 
     for &offer_idx in &offer_order {
-        let offer = &offers[offer_idx];
-        let mut offer_remaining = offer.quantity;
-        if offer_remaining == 0 {
+        let offer = &mut offers[offer_idx];
+        if offer.quantity == 0 {
             continue;
         }
 
@@ -230,6 +245,7 @@ pub fn resolve_trades_with_preference(
                     && offer.price_per_unit <= bids[i].max_price_per_unit
                     && bids[i].buyer != offer.seller
                     && bid_remaining[i] > 0
+                    && eligible(bids[i].buyer, offer.seller)
             })
             .collect();
 
@@ -242,10 +258,10 @@ pub fn resolve_trades_with_preference(
         });
 
         for &bid_idx in &candidates {
-            if offer_remaining == 0 {
+            if offer.quantity == 0 {
                 break;
             }
-            let trade_qty = offer_remaining.min(bid_remaining[bid_idx]);
+            let trade_qty = offer.quantity.min(bid_remaining[bid_idx]);
             if trade_qty == 0 {
                 continue;
             }
@@ -258,7 +274,7 @@ pub fn resolve_trades_with_preference(
                 price_per_unit: price,
                 total_cost: price * trade_qty as i64,
             });
-            offer_remaining -= trade_qty;
+            offer.quantity -= trade_qty;
             bid_remaining[bid_idx] -= trade_qty;
         }
     }

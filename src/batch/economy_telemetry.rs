@@ -263,7 +263,13 @@ impl Opening {
                 "industry": industry_rows(opening, closing, &output),
             })
         }).collect();
-        json!({ "market": market_rows, "nations": nation_rows })
+        json!({
+            "market": market_rows,
+            "nations": nation_rows,
+            "incorporated_minor_markets": report.incorporated_minor_markets.iter()
+                .map(|(minor, owner)| (minor.0, owner.0))
+                .collect::<Vec<_>>(),
+        })
     }
 }
 

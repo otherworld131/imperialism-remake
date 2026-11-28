@@ -221,6 +221,7 @@ pub enum ResourceOut {
     TradeExport,
     ImmigrationConsumed,
     ConstructionConsumed,
+    MinorMarketConsumption,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -906,6 +907,7 @@ impl From<d::ledger::ResourceOut> for ResourceOut {
             D::TradeExport => Self::TradeExport,
             D::ImmigrationConsumed => Self::ImmigrationConsumed,
             D::ConstructionConsumed => Self::ConstructionConsumed,
+            D::MinorMarketConsumption => Self::MinorMarketConsumption,
         }
     }
 }
@@ -922,6 +924,7 @@ impl From<ResourceOut> for d::ledger::ResourceOut {
             ResourceOut::TradeExport => D::TradeExport,
             ResourceOut::ImmigrationConsumed => D::ImmigrationConsumed,
             ResourceOut::ConstructionConsumed => D::ConstructionConsumed,
+            ResourceOut::MinorMarketConsumption => D::MinorMarketConsumption,
         }
     }
 }

@@ -32,7 +32,7 @@ use crate::turn::rewards_phase::resolve_rewards;
 use crate::turn::scoring::{CouncilVoteResult, calculate_score, run_council_vote};
 use crate::turn::session::TurnSession;
 use crate::types::*;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 /// Result of processing one turn.
 #[derive(Debug)]
@@ -51,6 +51,8 @@ pub struct TurnReport {
     pub techs_available: Vec<(NationId, Vec<String>)>,
     pub council_vote: Option<CouncilVoteResult>,
     pub trade_transactions: Vec<TradeTransaction>,
+    /// Former minor market to capital holder at trade settlement.
+    pub incorporated_minor_markets: BTreeMap<NationId, NationId>,
     pub battles: Vec<BattleResult>,
     /// Naval battles resolved this turn.
     pub naval_battles: Vec<NavalBattleResult>,
@@ -133,6 +135,7 @@ impl TurnReport {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -306,6 +309,7 @@ pub fn begin_turn(game: &mut GameState) -> TurnSession {
         techs_available: Vec::new(),
         council_vote: None,
         trade_transactions: Vec::new(),
+        incorporated_minor_markets: BTreeMap::new(),
         battles: Vec::new(),
         naval_battles: Vec::new(),
         scores: Vec::new(),
@@ -1020,6 +1024,9 @@ fn finalize_resource_flow(game: &mut GameState, report: &mut TurnReport) {
         };
         if let Some(flow) = flows.get_mut(&txn.buyer) {
             flow.add_inflow(stockpile, ResourceIn::TradeImport, txn.quantity);
+            if report.incorporated_minor_markets.contains_key(&txn.buyer) {
+                flow.add_outflow(stockpile, ResourceOut::MinorMarketConsumption, txn.quantity);
+            }
         }
         if let Some(flow) = flows.get_mut(&txn.seller) {
             flow.add_outflow(stockpile, ResourceOut::TradeExport, txn.quantity);
@@ -9585,6 +9592,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -9742,6 +9750,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -10118,6 +10127,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -10200,6 +10210,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -10388,6 +10399,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -10528,6 +10540,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -11211,6 +11224,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -11346,6 +11360,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),
@@ -12726,6 +12741,7 @@ mod tests {
             techs_available: Vec::new(),
             council_vote: None,
             trade_transactions: Vec::new(),
+            incorporated_minor_markets: BTreeMap::new(),
             battles: Vec::new(),
             naval_battles: Vec::new(),
             scores: Vec::new(),

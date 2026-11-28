@@ -1,4 +1,5 @@
 use crate::economy::trade::{self, PreparedTradeSession};
+use crate::events::TreatyType;
 use crate::game_state::GameState;
 use crate::turn::processor::TurnReport;
 use crate::types::*;
@@ -334,7 +335,11 @@ pub(super) fn resolve_trade_session(
             interactive: false,
         },
     };
-    let offers = prepared.offers;
+    let mut offers = prepared.offers;
+    offers.retain(|offer| {
+        game.get_nation(offer.seller)
+            .is_some_and(|seller| seller.is_great_power() || is_independent_minor(seller))
+    });
 
     // 0. Deduct subsidy costs from Great Powers (skip anarchic nations)
     let gp_ids: Vec<NationId> = game
@@ -522,9 +527,7 @@ pub(super) fn resolve_trade_session(
     // 2b. AI GP BUY bids for the 5 intermediate materials each is short of —
     // sequenced after its resource bids so the shared cargo capacity and
     // treasury floor are respected. (The matching surplus OFFERS were placed
-    // into the frozen pool by `build_offer_pool`.) Minors become bidders for
-    // the manufactured offers via the `generate_minor_manufactured_bids`
-    // helper.
+    // into the frozen pool by `build_offer_pool`.)
     {
         for gp_id in &gp_ids {
             // The human-controlled (non-observer) seat buys only via the
@@ -597,13 +600,15 @@ pub(super) fn resolve_trade_session(
                 &game.world.market_state,
             ));
         }
-
-        // Minors bid for the manufactured commodities currently on offer,
-        // preserving the legacy per-(minor, commodity) skip roll.
-        let minor_bid_seed = game.next_rng_u64();
-        let minor_bids = generate_minor_manufactured_bids(game, &pool, minor_bid_seed);
-        all_bids.extend(minor_bids);
     }
+
+    let minor_bid_seed = game.next_rng_u64();
+    all_bids.extend(generate_minor_manufactured_bids(
+        game,
+        &pool,
+        minor_bid_seed,
+    ));
+    report.incorporated_minor_markets = incorporated_minor_markets(game);
 
     if offers.is_empty() && all_bids.is_empty() && player_transactions.is_empty() {
         // Clear player sell orders and return (the buy wishlist persists).
@@ -648,22 +653,48 @@ pub(super) fn resolve_trade_session(
     // 4. Resolve trades with preference system on the post-pick pool; the
     //    player's session-accepted transactions come first.
     let mut transactions = player_transactions;
-    transactions.extend(trade::resolve_trades_with_preference(
-        &pool,
+    transactions.extend(trade::match_trade_offers(
+        &mut pool,
         &all_bids,
         &relationship_scores,
         &subsidies_map,
+        |_, _| true,
     ));
+    let ordinary_trade_count = transactions.len();
+    // Resolve former minor demand against the stock left by ordinary buyers.
+    let markets = &report.incorporated_minor_markets;
+    let eligible = |buyer, seller| {
+        markets
+            .get(&buyer)
+            .is_some_and(|&owner| can_supply_minor_market(game, owner, seller))
+    };
+    let subject_bids = generate_manufactured_bids(
+        game,
+        &pool,
+        minor_bid_seed,
+        markets.keys().copied(),
+        eligible,
+    );
+    transactions.extend(trade::match_trade_offers(
+        &mut pool,
+        &subject_bids,
+        &relationship_scores,
+        &subsidies_map,
+        eligible,
+    ));
+    all_bids.extend(subject_bids);
 
     // 5. Apply transactions. Treasury delta + stockpile changes are uniform
     //    across resources, materials, and goods; cash-flow reporting is handled
     //    downstream by `finalize_cash_flow` reading `report.trade_transactions`
     //    (TradeExportRevenue for the seller, TradePurchase for the buyer).
     for txn in &transactions {
-        // Buyer pays money and receives the commodity into the right stockpile.
+        // Purchases for a former minor are consumed instead of entering a usable stockpile.
         if let Some(buyer) = game.get_nation_mut(txn.buyer) {
             buyer.economy.treasury -= txn.total_cost;
-            buyer.add_commodity(txn.commodity, txn.quantity);
+            if !report.incorporated_minor_markets.contains_key(&txn.buyer) {
+                buyer.add_commodity(txn.commodity, txn.quantity);
+            }
         }
         // Seller earns money and loses stock. For resource trades the only GP
         // sellers are the human (via player_sell_orders); for material/goods
@@ -732,7 +763,7 @@ pub(super) fn resolve_trade_session(
         (NationId, NationId),
         std::collections::BTreeSet<trade::Commodity>,
     > = std::collections::BTreeMap::new();
-    for txn in &transactions {
+    for txn in &transactions[..ordinary_trade_count] {
         trade_pairs
             .entry((txn.buyer, txn.seller))
             .or_default()
@@ -864,9 +895,13 @@ pub(super) fn resolve_trade_session(
         // The player's session-accepted trades are demand too — without them
         // sold could exceed demand in the market ticks.
         for pick in &prepared.accepted {
-            *demand_map
-                .entry(trade::Commodity::Resource(pick.resource))
-                .or_insert(0) += pick.quantity;
+            let commodity = trade::Commodity::Resource(pick.resource);
+            if offers
+                .iter()
+                .any(|offer| offer.seller == pick.seller && offer.commodity == commodity)
+            {
+                *demand_map.entry(commodity).or_insert(0) += pick.quantity;
+            }
         }
         for txn in transactions {
             *sold_map.entry(txn.commodity).or_insert(0) += txn.quantity;
@@ -990,34 +1025,75 @@ fn generate_minor_manufactured_bids(
     seed: u64,
 ) -> Vec<trade::TradeBid> {
     let human_id = game.human_player_nation;
-    let skip_chance = game.game_data.game_config.minor_goods_skip_chance.min(100);
-
-    // The human GP can disable auto-trade with minors entirely; when off,
-    // minors must not bid on the human's manufactured offers.
     let human_allows_minors = game
         .get_nation(human_id)
-        .map(|n| n.economy.auto_trade_with_minors)
-        .unwrap_or(true);
-
-    // Eligible minor buyers: non-anarchic, non-integrated minor nations.
-    let minor_ids: Vec<NationId> = game
+        .is_some_and(|nation| nation.economy.auto_trade_with_minors);
+    let minor_ids = game
         .world
         .nations
         .iter()
-        .filter(|n| {
-            !n.is_great_power() && !n.diplomacy.is_in_anarchy && n.diplomacy.integrated_by.is_none()
+        .filter(|nation| is_independent_minor(nation))
+        .map(|nation| nation.id);
+    generate_manufactured_bids(game, offers, seed, minor_ids, |_, seller| {
+        seller != human_id || human_allows_minors
+    })
+}
+
+fn is_independent_minor(nation: &crate::nation::Nation) -> bool {
+    !nation.is_great_power()
+        && !nation.diplomacy.is_in_anarchy
+        && nation.diplomacy.integrated_by.is_none()
+}
+
+fn incorporated_minor_markets(game: &GameState) -> std::collections::BTreeMap<NationId, NationId> {
+    game.world
+        .nations
+        .iter()
+        .filter(|nation| !nation.is_great_power() && !is_independent_minor(nation))
+        .filter_map(|minor| {
+            // Province ownership follows the old capital through partition and reconquest.
+            let owner = game.get_province(minor.capital_province_id)?.owner;
+            let power = game.get_nation(owner)?;
+            (power.is_great_power() && !power.diplomacy.is_in_anarchy).then_some((minor.id, owner))
         })
-        .map(|n| n.id)
-        .collect();
+        .collect()
+}
+
+fn can_supply_minor_market(game: &GameState, owner: NationId, seller: NationId) -> bool {
+    let Some(power) = game.get_nation(seller) else {
+        return false;
+    };
+    if !power.is_great_power()
+        || power.diplomacy.is_in_anarchy
+        || power.province_ids.is_empty()
+        || (seller == game.human_player_nation && !power.economy.auto_trade_with_minors)
+    {
+        return false;
+    }
+    let diplomacy = &game.world.diplomacy;
+    owner == seller
+        || (diplomacy.has_treaty(owner, seller, TreatyType::Alliance)
+            && !diplomacy.is_at_war(owner, seller))
+}
+
+fn generate_manufactured_bids(
+    game: &GameState,
+    offers: &[trade::TradeOffer],
+    seed: u64,
+    minor_ids: impl IntoIterator<Item = NationId>,
+    eligible: impl Fn(NationId, NationId) -> bool,
+) -> Vec<trade::TradeBid> {
+    let skip_chance = game.game_data.game_config.minor_goods_skip_chance.min(100);
 
     // Only manufactured (material/goods) offers are bid on by minors.
     let manufactured: Vec<&trade::TradeOffer> = offers
         .iter()
         .filter(|o| {
-            matches!(
-                o.commodity,
-                trade::Commodity::Material(_) | trade::Commodity::Goods(_)
-            )
+            o.quantity > 0
+                && matches!(
+                    o.commodity,
+                    trade::Commodity::Material(_) | trade::Commodity::Goods(_)
+                )
         })
         .collect();
 
@@ -1032,10 +1108,10 @@ fn generate_minor_manufactured_bids(
     // shapes demand the way real wholesale markets work — small economies
     // can only absorb so much per turn — and lets manufactured prices
     // breathe rather than monotonically climbing.
-    for &mid in &minor_ids {
+    for mid in minor_ids {
         let mut candidates: Vec<&trade::TradeOffer> = Vec::new();
         for offer in &manufactured {
-            if offer.seller == human_id && !human_allows_minors {
+            if !eligible(mid, offer.seller) {
                 continue;
             }
             // xorshift64 step for the deterministic per-(minor, commodity) skip.
@@ -1261,6 +1337,183 @@ mod tests {
         }];
         let bids = generate_minor_manufactured_bids(&game, &offers, 55);
         assert!(bids.is_empty());
+    }
+
+    fn partitioned_minor() -> GameState {
+        let mut game = game_with_gp_and_minor(0);
+        for (id, name) in [(2, "Ally"), (3, "Rival")] {
+            game.world.nations.push(Nation::new(
+                NationId(id),
+                name.to_string(),
+                NationColor::Blue,
+                NationType::GreatPower,
+                ProvinceId(id + 1),
+            ));
+        }
+
+        let capital = Province::new(
+            ProvinceId(2),
+            "Minor capital".to_string(),
+            NationId(1),
+            HexCoord::new(2, 0),
+            vec![],
+            1,
+        );
+        game.world.provinces.push(capital);
+        game.get_nation_mut(NationId(1))
+            .unwrap()
+            .add_province(ProvinceId(2));
+        let mut conquered_province = Province::new(
+            ProvinceId(4),
+            "Partitioned province".to_string(),
+            NationId(3),
+            HexCoord::new(4, 0),
+            vec![],
+            1,
+        );
+        conquered_province.conquest_origin = Some(NationId(10));
+        game.world.provinces.push(conquered_province);
+        let minor = game.get_nation_mut(NationId(10)).unwrap();
+        minor.diplomacy.is_in_anarchy = true;
+        minor.province_ids.clear();
+        game.world
+            .diplomacy
+            .ensure_relation(NationId(1), NationId(2))
+            .add_treaty(TreatyType::Alliance);
+        game
+    }
+
+    fn settle_lumber_offers(game: &mut GameState) -> TurnReport {
+        let commodity = trade::Commodity::Material(MaterialType::Lumber);
+        let offers = [(1, 15), (2, 12), (3, 10)]
+            .into_iter()
+            .map(|(seller, price)| {
+                let seller = NationId(seller);
+                game.get_nation_mut(seller)
+                    .unwrap()
+                    .add_commodity(commodity, 1);
+                trade::TradeOffer {
+                    seller,
+                    commodity,
+                    quantity: 1,
+                    price_per_unit: Money::dollars(price),
+                }
+            })
+            .collect();
+        game.transient.trade_session = Some(PreparedTradeSession {
+            offers,
+            accepted: vec![],
+            interactive: true,
+        });
+        let mut report = TurnReport::empty();
+        resolve_trade_session(game, &mut report, &std::collections::HashMap::new());
+        report
+    }
+
+    #[test]
+    fn partitioned_minor_buys_from_eligible_ally_even_with_negative_treasury() {
+        let mut game = partitioned_minor();
+        let minor = NationId(10);
+        let ally = NationId(2);
+        let opening_balance = Money::dollars(-500);
+        let buyer = game.get_nation_mut(minor).unwrap();
+        buyer.economy.treasury = opening_balance;
+        game.get_nation_mut(NationId(1))
+            .unwrap()
+            .economy
+            .auto_trade_with_minors = false;
+
+        let report = settle_lumber_offers(&mut game);
+        assert_eq!(report.incorporated_minor_markets[&minor], NationId(1));
+        let [purchase] = report.trade_transactions.as_slice() else {
+            panic!("expected exactly one manufactured purchase");
+        };
+        assert_eq!((purchase.buyer, purchase.seller), (minor, ally));
+        let buyer = game.get_nation(minor).unwrap();
+        let seller = game.get_nation(ally).unwrap();
+        assert_eq!(
+            buyer.economy.treasury,
+            opening_balance - purchase.total_cost
+        );
+        assert_eq!(seller.economy.treasury, purchase.total_cost);
+        assert_eq!(buyer.commodity_amount(purchase.commodity), 0);
+        assert_eq!(seller.commodity_amount(purchase.commodity), 0);
+        assert_eq!(
+            game.get_nation(NationId(3))
+                .unwrap()
+                .commodity_amount(purchase.commodity),
+            1
+        );
+    }
+
+    #[test]
+    fn former_minor_cannot_buy_from_a_wartime_ally() {
+        let mut game = partitioned_minor();
+        let owner = NationId(1);
+        let ally = NationId(2);
+        game.world.diplomacy.declare_war(owner, ally);
+        game.world.diplomacy.declare_war(owner, NationId(10));
+        let report = settle_lumber_offers(&mut game);
+        assert_eq!(report.trade_transactions.len(), 1);
+        assert_eq!(report.trade_transactions[0].seller, owner);
+    }
+
+    #[test]
+    fn capital_transfer_replaces_supplier_set_and_liberation_restores_independent_buyer() {
+        let mut game = partitioned_minor();
+        let minor = NationId(10);
+        let capital = ProvinceId(2);
+        game.get_nation_mut(minor).unwrap().diplomacy.integrated_by = Some(NationId(1));
+        game.get_province_mut(capital).unwrap().owner = NationId(3);
+        let report = settle_lumber_offers(&mut game);
+        assert_eq!(report.incorporated_minor_markets[&minor], NationId(3));
+        assert_eq!(report.trade_transactions.len(), 1);
+        assert_eq!(report.trade_transactions[0].seller, NationId(3));
+
+        let restored_capital = ProvinceId(5);
+        let nation = game.get_nation_mut(minor).unwrap();
+        nation.diplomacy.integrated_by = None;
+        nation.diplomacy.is_in_anarchy = false;
+        nation.capital_province_id = restored_capital;
+        nation.province_ids.push(restored_capital);
+        let report = settle_lumber_offers(&mut game);
+        assert!(!report.incorporated_minor_markets.contains_key(&minor));
+        assert_eq!(report.trade_transactions.len(), 1);
+        assert_eq!(report.trade_transactions[0].buyer, minor);
+        assert_eq!(
+            game.get_nation(minor)
+                .unwrap()
+                .commodity_amount(report.trade_transactions[0].commodity),
+            1
+        );
+    }
+
+    #[test]
+    fn trade_settlement_skips_a_frozen_raw_offer_from_an_absorbed_minor() {
+        let mut game = partitioned_minor();
+        let pick = trade::AcceptedTrade {
+            seller: NationId(10),
+            resource: ResourceType::Timber,
+            quantity: 4,
+            price_per_unit: Money::dollars(100),
+        };
+        game.transient.trade_session = Some(PreparedTradeSession {
+            offers: vec![trade::TradeOffer {
+                seller: pick.seller,
+                commodity: trade::Commodity::Resource(pick.resource),
+                quantity: pick.quantity,
+                price_per_unit: pick.price_per_unit,
+            }],
+            accepted: vec![pick],
+            interactive: true,
+        });
+        let mut report = TurnReport::empty();
+        resolve_trade_session(&mut game, &mut report, &std::collections::HashMap::new());
+        assert!(report.trade_transactions.is_empty());
+        assert_eq!(
+            game.get_nation(NationId(10)).unwrap().economy.treasury,
+            Money::ZERO
+        );
     }
 
     // ── material_buy_bids ───────────────────────────────────────────
