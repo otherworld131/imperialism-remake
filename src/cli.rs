@@ -38,7 +38,7 @@ pub(crate) struct CliArgs {
     #[arg(long, requires = "batch_mode", value_name = "PATH")]
     pub batch_opening: Option<PathBuf>,
 
-    /// Write the next opening of a single capped batch run to a new save file.
+    /// Save the opening after a single capped batch run without overwriting a file.
     #[arg(long, requires = "batch_mode", value_name = "PATH")]
     pub batch_save_opening: Option<PathBuf>,
 

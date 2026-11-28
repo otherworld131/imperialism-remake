@@ -102,6 +102,7 @@ fn checkpoint_replay_and_decision_capture_preserve_turn_results() {
         ],
     );
     assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("already exists"));
     assert_eq!(fs::read(dir.0.join("opening.save")).unwrap(), checkpoint);
 
     let wrong_seed = Command::new(env!("CARGO_BIN_EXE_imperialism"))
@@ -121,4 +122,21 @@ fn checkpoint_replay_and_decision_capture_preserve_turn_results() {
     assert!(!wrong_seed.status.success());
     assert!(String::from_utf8_lossy(&wrong_seed.stderr).contains("must match the manifest"));
     assert!(!dir.0.join("invalid.jsonl").exists());
+
+    let mut different_manifest = full[0]["data"]["manifest"].clone();
+    different_manifest["setup"]["great_powers"] = 6.into();
+    let manifest_path = dir.0.join("different-manifest.json");
+    fs::write(&manifest_path, different_manifest.to_string()).unwrap();
+    let wrong_roster = Command::new(env!("CARGO_BIN_EXE_imperialism"))
+        .current_dir(&dir.0)
+        .args([
+            "--batch-manifest",
+            "different-manifest.json",
+            "--batch-opening",
+            "opening.save",
+        ])
+        .output()
+        .unwrap();
+    assert!(!wrong_roster.status.success());
+    assert!(String::from_utf8_lossy(&wrong_roster.stderr).contains("nation counts must match"));
 }

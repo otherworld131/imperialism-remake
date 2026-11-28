@@ -126,13 +126,17 @@ impl Manifest {
         if !game.observer_mode || game.is_game_over() {
             return Err("batch opening must be a current observer game with turns remaining");
         }
+        let great_powers = game.great_powers().len();
+        let minor_nations = game.world.nations.len() - great_powers;
         if game.world.map_key != run.seed
             || game.difficulty != self.game_difficulty()
             || game.world.hex_map.width() != self.setup.width
             || game.world.hex_map.height() != self.setup.height
+            || great_powers != self.setup.great_powers as usize
+            || minor_nations != self.setup.minor_nations as usize
         {
             return Err(
-                "batch opening seed, difficulty and map dimensions must match the manifest",
+                "batch opening seed, difficulty, map dimensions and nation counts must match the manifest",
             );
         }
         Ok(())

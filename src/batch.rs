@@ -439,8 +439,15 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
     {
         return Err("batch openings require exactly one run".into());
     }
-    if args.batch_save_opening.is_some() && manifest.max_turns.is_none() {
-        return Err("saving an opening requires a batch turn cap".into());
+    if let Some(path) = &args.batch_save_opening {
+        if manifest.max_turns.is_none() {
+            return Err("saving an opening requires a batch turn cap".into());
+        }
+        match path.symlink_metadata() {
+            Ok(_) => return Err(format!("opening {} already exists", path.display()).into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+            Err(error) => return Err(format!("opening {}: {error}", path.display()).into()),
+        }
     }
     let (mut opening, opening_blake3) = if let Some(path) = &args.batch_opening {
         let bytes =

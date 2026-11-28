@@ -132,6 +132,7 @@ pub struct MarketFillRecord {
 /// In-turn state that is either not serialized or rebuilt each turn.
 #[derive(Default, Clone)]
 pub struct TransientState {
+    /// Collected for opted-in diagnostic turns and drained after resolution.
     pub decision_trace: Option<crate::turn::decision_trace::DecisionTrace>,
     /// Frozen trade offer pool + player session decisions, handed from
     /// `begin_turn` to `finish_turn` (card #494). Consumed by the trade

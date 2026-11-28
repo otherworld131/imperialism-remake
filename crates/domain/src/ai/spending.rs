@@ -2873,6 +2873,8 @@ mod tests {
             .push(prospector);
         let route = rail_plan(free, HexCoord::new(6, 3));
         let mut plans = vec![rail_plan(blocked, HexCoord::new(4, 3)), route.clone()];
+        game.transient.decision_trace = Some(Default::default());
+        record_infrastructure_plans(&mut game, nation, &plans, Money::ZERO, "commitment");
         assert!(execute_infrastructure(
             &mut game,
             nation,
@@ -2898,6 +2900,22 @@ mod tests {
             Money::ZERO
         ));
         assert!(game.get_nation(nation).unwrap().military.civilians[0].working);
+        let trace = game.transient.decision_trace.unwrap();
+        assert!(matches!(
+            trace.infrastructure.as_slice(),
+            [
+                InfrastructureDecision::AiInfrastructurePlan {
+                    dispatchable: false,
+                    ..
+                },
+                InfrastructureDecision::AiInfrastructurePlan {
+                    dispatchable: true,
+                    ..
+                },
+                InfrastructureDecision::AiInfrastructureDispatch { moved: true, .. },
+                InfrastructureDecision::AiInfrastructureDispatch { moved: false, .. },
+            ]
+        ));
     }
 
     /// Card #217 follow-up: when the engineer is parked at a built rail line

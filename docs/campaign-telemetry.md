@@ -85,12 +85,15 @@ of an empty file.
 python3 tools/campaign_build.py build --base "$base" --output "$baseline_build"
 python3 tools/campaign_build.py build --base "$base" --patch "$patch" --output "$candidate_build"
 scripts/cargo-slot.sh python3 tools/campaign_build.py compare \
-  --baseline "$baseline_build" --candidate "$candidate_build" \
+  --baseline "$baseline_build" --baseline-base "$base" \
+  --candidate "$candidate_build" --candidate-base "$base" --candidate-patch "$patch" \
   --manifest "$manifest" --expect-different --output "$paired"
 python3 tools/campaign_metrics.py "$paired/baseline.jsonl" --compare "$paired/candidate.jsonl"
 ```
 
-The compare command verifies the binaries and writes provenance before each replay.
+The build command takes the slot during compilation. The compare command checks
+the requested source revisions and patches, verifies the binaries and writes
+provenance before each replay.
 Use `--expect-different` when the patch should change the executable. Preserve the
 copied manifest and both provenance files with your results. For changes built
 from the same saved position, pass `--opening PATH` to compare as well. Use
@@ -111,14 +114,15 @@ target/release/imperialism --batch 1 --batch-seed "$seed" --batch-max-turns 4 \
 ```
 
 Reuse the same saved opening for each variant. The loader accepts current-format
-observer saves and checks the seed, difficulty and dimensions against the run.
+observer saves and checks the seed, difficulty, dimensions and nation counts
+against the run. The saved names and flags supply the flavor for the replay.
 The trace start identifies the exact save bytes with `opening_blake3`. The trace
 uses absolute campaign turn numbers, and the summary's resolved count starts
 at zero for each replay. The `decisions` field appears only with
 `--batch-decisions`. Infrastructure rows show dispatch eligibility for orchard
 candidates and commitments at the start of AI spending, then actual dispatches.
-Meal rows record raw and
-canned consumption, unsated demand and worker deaths at food resolution. Join
+Meal rows record raw and canned consumption, unsated demand and worker deaths
+at food resolution. Join
 these rows to `economy` by turn and nation ID for actual fruit production,
 freight overflow and market imports. [Transport flow](findings.md#transport-and-warehouse-deliveries)
 

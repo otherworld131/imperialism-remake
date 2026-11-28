@@ -40,3 +40,9 @@ In the archived six-seed orchard comparison, traded units fell 19.9% and Great
 Power textile output fell 30.0% across turns 1–400. Both variants completed all
 six campaigns. Use the per-seed rows to distinguish broad shifts from changes
 concentrated in one campaign. [Paired campaign impact](campaign-telemetry.md#paired-impact-before-integration)
+
+## Advisory pilot baseline
+
+The first locked scan on 2026-11-28 flagged `ttf-parser` as unmaintained and
+reported six RustSec advisories in the `quick-xml` and `zstd` dependency chains.
+[Dependency advisory workflow](development-harness.md#review-rust-dependency-advisories)

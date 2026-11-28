@@ -205,8 +205,9 @@ cargo run --release --features gui --bin imperialism-gui
 | `PERF_STATS=1` | FPS diagnostics + automated perf run (end turn, zoom-out pan, frame-pacing summary, exit) |
 | `MAP_SCREENSHOT=<path>` | Capture the window after settling, then exit (`MAP_DEBUG_MODE`, `MAP_DEBUG_ZOOM`, `MAP_DEBUG_FOG`, `MAP_DEBUG_STRAIGHT`, `MAP_SCREENSHOT_FRAME` tweak the shot) |
 | `INTRO_DEBUG=1` | Keep the title splash under `MAP_SCREENSHOT` (which otherwise skips straight into a game) so the intro screen can be captured |
+| `COUNCIL_SMOKE_SEED=…` and `COUNCIL_SMOKE_SCREENSHOT=…` | Resolve 1915 Q1 from a fresh seeded observer map and capture the Politics newspaper as a PNG |
 | `M6_DEBUG`…`M11_DEBUG` | Scripted interaction drivers (units/trade/diplomacy/battles/setup/between-turns-session flows) for screenshot verification — see `crates/presentation/src/app.rs` |
-| `SESSION_AUTO_SKIP=1` | Suppress the interactive between-turns sessions (card #494) — end turns resolve straight through, as the `M6`–`M10` drivers and `PERF_STATS` runs expect (those set this implicitly) |
+| `SESSION_AUTO_SKIP=1` | Suppress interactive between-turns sessions (card #494). The `M6`–`M10` drivers, performance runs and Council smoke imply this flag. |
 
 Linux/Wayland users can opt into the native Wayland backend with
 `--features gui,wayland` (off by default; needs libwayland dev packages).

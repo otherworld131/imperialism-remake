@@ -18,7 +18,11 @@ class CampaignBuildTest(unittest.TestCase):
         manifest.write_text("{}\n")
         self.args = SimpleNamespace(
             baseline=self.root / "a",
+            baseline_base="HEAD",
+            baseline_patch=None,
             candidate=self.root / "b",
+            candidate_base="HEAD",
+            candidate_patch=None,
             expect_different=True,
             manifest=manifest,
             opening=None,
@@ -30,11 +34,10 @@ class CampaignBuildTest(unittest.TestCase):
         binary = directory / "target/release/imperialism"
         binary.parent.mkdir(parents=True)
         (directory / "source").mkdir()
-        binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{label}' > \"$4\"\n")
+        binary.write_text(f"#!/bin/sh\nprintf '%s\\n' '{label}' \"$@\" > \"$4\"\n")
         binary.chmod(0o755)
         (directory / "build.json").write_text(json.dumps({
-            "base_sha": "base",
-            "patch_sha256": "patch",
+            **campaign_build.source_identity("HEAD", b""),
             "executable_sha256": campaign_build.sha256(binary),
         }))
         return binary
@@ -42,13 +45,18 @@ class CampaignBuildTest(unittest.TestCase):
     def test_run_records_hashes_and_uses_isolated_executables(self):
         base = self.variant(self.args.baseline, "base")
         candidate = self.variant(self.args.candidate, "candidate")
+        self.args.opening = self.root / "test-opening.save"
+        self.args.opening.write_bytes(b"fixed opening")
+        self.args.decisions = True
         campaign_build.compare(self.args)
         digests = set()
         for label, binary in [("baseline", base), ("candidate", candidate)]:
             record = json.loads((self.args.output / f"{label}-provenance.json").read_text())
             self.assertEqual(record["executable_sha256"], campaign_build.sha256(binary))
             self.assertEqual(record["manifest_sha256"], campaign_build.sha256(self.args.manifest))
-            self.assertTrue((self.args.output / f"{label}.jsonl").is_file())
+            self.assertEqual(record["opening_sha256"], campaign_build.sha256(self.args.opening))
+            arguments = (self.args.output / f"{label}.jsonl").read_text().splitlines()
+            self.assertEqual(arguments[-3:], ["--batch-opening", str(self.args.output / "opening.save"), "--batch-decisions"])
             digests.add(record["executable_sha256"])
         self.assertEqual(len(digests), 2)
 
@@ -59,6 +67,21 @@ class CampaignBuildTest(unittest.TestCase):
             campaign_build.compare(self.args)
         candidate.write_text("modified")
         with self.assertRaisesRegex(ValueError, "executable changed"):
+            campaign_build.compare(self.args)
+        self.assertFalse(self.args.output.exists())
+
+    def test_compare_requires_the_requested_source_and_patch_identities(self):
+        self.variant(self.args.baseline, "base")
+        self.variant(self.args.candidate, "candidate")
+        record = self.args.candidate / "build.json"
+        original = json.loads(record.read_text())
+        record.write_text(json.dumps(dict(original, base_sha="another SHA")))
+        with self.assertRaisesRegex(ValueError, "base_sha differs"):
+            campaign_build.compare(self.args)
+        record.write_text(json.dumps(original))
+        self.args.candidate_patch = self.root / "changed.patch"
+        self.args.candidate_patch.write_bytes(b"different patch")
+        with self.assertRaisesRegex(ValueError, "patch_sha256 differs"):
             campaign_build.compare(self.args)
         self.assertFalse(self.args.output.exists())
 
@@ -77,6 +100,7 @@ class CampaignBuildTest(unittest.TestCase):
         source.write_text("candidate\n")
         source_patch = self.root / "source.patch"
         source_patch.write_bytes(git("diff", "--binary"))
+        self.args.candidate = repository / "candidate"
         slot = self.root / "test-slot"
         slot.write_text(
             '#!/bin/sh\nset -eu\ntest "$CARGO_BUILD_BUILD_DIR" = "$8"\n'

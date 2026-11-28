@@ -12,6 +12,7 @@ cargo test --locked -p domain-snapshot
 cargo test --locked --test architecture
 ./scripts/check.sh
 ./scripts/smoke_test.sh
+python3 -B -m unittest discover -s tools
 ```
 
 Run the snapshot suite when changing persisted state and the architecture suite

@@ -26,8 +26,16 @@ pub(crate) struct CouncilSmoke {
 
 impl CouncilSmoke {
     pub fn from_env() -> Result<Option<Self>, String> {
-        let seed = std::env::var(SEED_ENV);
-        let path = std::env::var_os(SCREENSHOT_ENV).map(PathBuf::from);
+        Self::from_config(
+            std::env::var(SEED_ENV),
+            std::env::var_os(SCREENSHOT_ENV).map(PathBuf::from),
+        )
+    }
+
+    fn from_config(
+        seed: Result<String, std::env::VarError>,
+        path: Option<PathBuf>,
+    ) -> Result<Option<Self>, String> {
         if matches!(seed, Err(std::env::VarError::NotPresent)) && path.is_none() {
             return Ok(None);
         }
@@ -61,7 +69,13 @@ pub(crate) fn drive(
     mut exit: MessageWriter<AppExit>,
 ) {
     if smoke.started.elapsed() >= TIMEOUT {
-        error!("Timed out waiting for the final Council screenshot");
+        error!(
+            "Timed out waiting for the final Council screenshot (submitted={}, screen={:?}, phase={:?}, news_frames={})",
+            smoke.submitted,
+            screen.get(),
+            phase.get(),
+            smoke.news_frames,
+        );
         exit.write(AppExit::error());
         return;
     }
@@ -111,5 +125,30 @@ pub(crate) fn drive(
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env::VarError::NotPresent;
+
+    #[test]
+    fn smoke_requires_both_a_nonblank_seed_and_png_destination() {
+        let png = || Some(PathBuf::from("council.png"));
+        assert!(
+            CouncilSmoke::from_config(Err(NotPresent), None)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            CouncilSmoke::from_config(Ok("seed".into()), png())
+                .unwrap()
+                .is_some()
+        );
+        assert!(CouncilSmoke::from_config(Err(NotPresent), png()).is_err());
+        assert!(CouncilSmoke::from_config(Ok(" ".into()), png()).is_err());
+        assert!(CouncilSmoke::from_config(Ok("seed".into()), None).is_err());
+        assert!(CouncilSmoke::from_config(Ok("seed".into()), Some("council.jpg".into())).is_err());
     }
 }
