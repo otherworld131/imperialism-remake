@@ -1574,7 +1574,16 @@ pub(super) fn collect_resources(game: &mut GameState, report: &mut TurnReport) {
 /// "free" capital-tile delivery; the original Imperialism model is that
 /// everything moves on rails.
 fn resolve_transport(game: &mut GameState, report: &mut TurnReport) {
-    // Gather per-nation resource production from this turn
+    // Charge only credited yields. Collection already checks connectivity and rounds per source.
+    let mut collected = HashMap::<NationId, std::collections::BTreeMap<ResourceType, u32>>::new();
+    for &(nation_id, resource, amount) in &report.resource_production {
+        *collected
+            .entry(nation_id)
+            .or_default()
+            .entry(resource)
+            .or_default() += amount;
+    }
+
     let nation_ids: Vec<NationId> = game.world.nations.iter().map(|n| n.id).collect();
 
     for nation_id in nation_ids {
@@ -1599,29 +1608,26 @@ fn resolve_transport(game: &mut GameState, report: &mut TurnReport) {
             allocations: transport.allocations.clone(),
         };
         let require_explicit_allocations = nation_id == game.human_player_nation;
-        let bonus_multiplier = match game.difficulty {
-            Difficulty::Hard if nation_id != game.human_player_nation => 1.1,
-            Difficulty::NighOnImpossible if nation_id != game.human_player_nation => 1.25,
-            _ => 1.0,
-        };
-
-        // Trello #484: capital-tile yields are NOT free — collapse local and
-        // remote into a single demand pool. Both go through the same freight
-        // gate so a nation with zero (or unallocated) freight loses every
-        // resource it collected this turn, capital tile included.
-        let (local_items, remote_items) =
-            crate::economy::current_collectable_resources(game, nation_id);
-        let mut items: Vec<(ResourceType, u32)> = Vec::new();
-        for (resource, qty) in local_items.into_iter().chain(remote_items.into_iter()) {
-            if qty == 0 {
-                continue;
-            }
-            let adjusted = (qty as f64 * bonus_multiplier).round() as u32;
-            if let Some(entry) = items.iter_mut().find(|(r, _)| *r == resource) {
-                entry.1 = entry.1.saturating_add(adjusted);
-            } else {
-                items.push((resource, adjusted));
-            }
+        let mut items: Vec<_> = collected.remove(&nation_id).into_iter().flatten().collect();
+        let claimed_freight: u64 = items
+            .iter()
+            .map(|&(resource, quantity)| {
+                let allocated =
+                    transport.allocation_for(crate::economy::FreightTarget::Resource(resource));
+                u64::from(quantity.min(allocated))
+            })
+            .sum();
+        if claimed_freight > u64::from(combined_transport.freight_cars) {
+            // Preserve the capital-first tie-break when allocations exceed capacity.
+            let (local, _) = crate::economy::current_collectable_resources(game, nation_id);
+            items.sort_by_key(|&(resource, _)| {
+                (
+                    !local
+                        .iter()
+                        .any(|&(local_resource, _)| local_resource == resource),
+                    resource,
+                )
+            });
         }
 
         let total_produced: u32 = items.iter().map(|(_, q)| *q).sum();
@@ -7931,6 +7937,144 @@ mod tests {
         let nation = game.get_nation(NationId(1)).unwrap();
         assert_eq!(nation.resource_amount(ResourceType::Grain), 1);
         assert_eq!(nation.resource_amount(ResourceType::Timber), 1);
+    }
+
+    #[test]
+    fn transport_overbooking_preserves_the_capital_resource_tie_break() {
+        let mut game = test_game_state();
+        let nation_id = NationId(1);
+        let transport = &mut game.get_nation_mut(nation_id).unwrap().economy.transport;
+        transport.build_freight_cars(1);
+        transport.set_resource_allocation(ResourceType::Grain, 1);
+        transport.set_resource_allocation(ResourceType::Timber, 1);
+
+        let report = process_turn(&mut game);
+
+        assert_eq!(
+            report.transport_overflow,
+            vec![(nation_id, ResourceType::Timber, 1)]
+        );
+    }
+
+    #[test]
+    fn transport_overflow_matches_source_rounding_and_leaves_a_mill_recipe() {
+        // Pooling first rounds up on Hard here and rounds down on Nigh on Impossible.
+        for (difficulty, improvement, expected_overflow) in [
+            (Difficulty::Hard, 0, 6),
+            (Difficulty::NighOnImpossible, 1, 20),
+        ] {
+            let mut game = test_game_state();
+            game.difficulty = difficulty;
+            game.human_player_nation = NationId(2);
+            let nation_id = NationId(1);
+            let province_id = ProvinceId(1);
+            let capital = HexCoord::new(4, 4);
+            let mut coords = vec![capital];
+            coords.extend(capital.neighbors());
+            for &coord in &coords {
+                let mut tile = Tile::with_province(TerrainType::Forest, province_id);
+                tile.set_resource(ResourceType::Timber);
+                tile.set_improvement_level(improvement);
+                if coord == capital {
+                    tile.is_country_capital = true;
+                    tile.infrastructure.has_depot = true;
+                }
+                game.world.hex_map.set_tile(coord, tile);
+            }
+            let province = game.get_province_mut(province_id).unwrap();
+            province.capital_tile = capital;
+            province.tiles = coords;
+            let nation = game.get_nation_mut(nation_id).unwrap();
+            nation.add_resource(ResourceType::Timber, 1);
+            nation.economy.labor.untrained = 4;
+            nation.economy.buildings = vec![Building::new(BuildingType::LumberMill, 1)];
+            nation.economy.transport.build_freight_cars(1);
+            nation
+                .economy
+                .transport
+                .set_resource_allocation(ResourceType::Timber, 1);
+
+            let mut report = TurnReport::empty();
+            run_economy_pre_trade(&mut game, &mut report);
+
+            assert_eq!(
+                report.transport_overflow,
+                [(nation_id, ResourceType::Timber, expected_overflow)]
+            );
+            let nation = game.get_nation(nation_id).unwrap();
+            assert_eq!(nation.material_amount(MaterialType::Lumber), 1);
+            assert_eq!(nation.resource_amount(ResourceType::Timber), 0);
+        }
+    }
+
+    #[test]
+    fn transport_ignores_uncredited_yield_from_a_disconnected_province() {
+        let mut game = test_game_state();
+        let nation_id = NationId(1);
+        let depot_province = ProvinceId(2);
+        let disconnected_province = ProvinceId(3);
+        let capital = HexCoord::new(0, 0);
+        let home_forest = HexCoord::new(1, 0);
+        let depot = HexCoord::new(2, 0);
+        let disconnected_forest = HexCoord::new(3, 0);
+
+        let mut depot_tile = Tile::with_province(TerrainType::Hills, depot_province);
+        depot_tile.infrastructure.has_depot = true;
+        game.world.hex_map.set_tile(depot, depot_tile);
+        let mut forest = Tile::with_province(TerrainType::Forest, disconnected_province);
+        forest.set_resource(ResourceType::Timber);
+        game.world.hex_map.set_tile(disconnected_forest, forest);
+        game.world.hex_map.add_rail_link(capital, home_forest);
+        game.world.hex_map.add_rail_link(home_forest, depot);
+        game.world.provinces.extend([
+            Province::new(
+                depot_province,
+                "Depot".into(),
+                nation_id,
+                depot,
+                vec![depot],
+                4,
+            ),
+            Province::new(
+                disconnected_province,
+                "Forest".into(),
+                nation_id,
+                disconnected_forest,
+                vec![disconnected_forest],
+                4,
+            ),
+        ]);
+        let nation = game.get_nation_mut(nation_id).unwrap();
+        nation.add_province(depot_province);
+        nation.add_province(disconnected_province);
+        nation.add_resource(ResourceType::Timber, 1);
+        nation.economy.labor.untrained = 4;
+        nation.economy.buildings = vec![Building::new(BuildingType::LumberMill, 1)];
+        nation.economy.transport.build_freight_cars(1);
+        nation
+            .economy
+            .transport
+            .set_resource_allocation(ResourceType::Timber, 1);
+
+        let mut report = TurnReport::empty();
+        run_economy_pre_trade(&mut game, &mut report);
+
+        assert_eq!(
+            report.disconnected_resources,
+            [(nation_id, ResourceType::Timber, 1)]
+        );
+        assert!(
+            !report
+                .transport_overflow
+                .iter()
+                .any(|&(_, resource, _)| resource == ResourceType::Timber)
+        );
+        assert_eq!(
+            game.get_nation(nation_id)
+                .unwrap()
+                .material_amount(MaterialType::Lumber),
+            1
+        );
     }
 
     #[test]
