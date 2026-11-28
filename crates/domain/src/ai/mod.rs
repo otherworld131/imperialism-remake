@@ -2,6 +2,7 @@ pub mod assessment;
 pub mod common;
 mod diplomacy;
 pub(crate) mod economy;
+mod fruit_routes;
 mod labor;
 pub(crate) mod lua_bridge;
 mod military;

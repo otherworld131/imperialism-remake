@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, HashMap, hash_map::Entry};
 
 /// Match `resolve_transport`'s difficulty bonus so AI allocation caps line up
 /// with the quantities actually delivered each turn.
-fn ai_difficulty_multiplier(game: &GameState, nation_id: NationId) -> f64 {
+pub(super) fn ai_difficulty_multiplier(game: &GameState, nation_id: NationId) -> f64 {
     if nation_id == game.human_player_nation {
         return 1.0;
     }

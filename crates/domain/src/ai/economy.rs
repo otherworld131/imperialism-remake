@@ -297,8 +297,11 @@ pub(super) fn score_province(
 /// A single planned depot placement.
 #[derive(Debug, Clone)]
 pub(super) struct DepotPlan {
-    /// Where the depot will go.
+    /// Where the depot or port will go.
     pub candidate: HexCoord,
+    pub port: bool,
+    /// Existing orchard output unlocked by a worker-food project.
+    pub fruit: Vec<(HexCoord, u32)>,
     /// Full node sequence from `origin_capital` to `candidate`, in build
     /// order (edge model). Remaining work is the consecutive pairs that
     /// don't yet have a rail link — see [`DepotPlan::first_unbuilt_edge`].
@@ -322,6 +325,33 @@ pub(super) struct DepotPlan {
 }
 
 impl DepotPlan {
+    pub(super) fn port_at(candidate: HexCoord) -> Self {
+        Self {
+            candidate,
+            port: true,
+            fruit: Vec::new(),
+            path: vec![candidate],
+            origin_capital: candidate,
+            path_cost: Money::ZERO,
+            coverage_value: 0,
+            net_score: 0.0,
+        }
+    }
+
+    pub(super) fn next_step(
+        &self,
+        map: &HexMap,
+    ) -> (HexCoord, crate::economy::civilians::BuildTask) {
+        use crate::economy::civilians::BuildTask;
+        if self.port {
+            return (self.candidate, BuildTask::Port);
+        }
+        self.first_unbuilt_edge(map)
+            .map_or((self.candidate, BuildTask::Depot), |(from, to)| {
+                (from, BuildTask::Railroad { to })
+            })
+    }
+
     /// The first consecutive path pair that still needs a rail link laid
     /// (`(from, to)`), in build order. `None` when every edge is already
     /// built — the candidate is reached and it's time to drop the depot.
@@ -511,7 +541,7 @@ fn plan_next_depot_with(
     }
 
     // ── Check existing commitment first ───────────────────────
-    if let Some(t) = commitment {
+    if let Some(t) = commitment.filter(|t| !t.port) {
         let cand_tile = game.world.hex_map.get_tile(t.candidate);
         let fulfilled = cand_tile.is_some_and(|tile| tile.infrastructure.has_depot);
         let candidate_ownership_ok = owned_hexes.contains(&t.candidate);
@@ -543,6 +573,7 @@ fn plan_next_depot_with(
                 cfg,
                 &nation.researched_techs,
                 &game.game_data,
+                &HashSet::new(),
             );
             if t.candidate == t.origin_capital || dist.contains_key(&t.candidate) {
                 let path = reconstruct_path(&prev, t.candidate);
@@ -583,6 +614,8 @@ fn plan_next_depot_with(
                     let net_score = net_score(coverage_value, path_cost, cfg);
                     let plan = DepotPlan {
                         candidate: t.candidate,
+                        port: false,
+                        fruit: Vec::new(),
                         path,
                         origin_capital: t.origin_capital,
                         path_cost,
@@ -635,6 +668,7 @@ fn plan_next_depot_with(
         cfg,
         &nation.researched_techs,
         &game.game_data,
+        &HashSet::new(),
     );
 
     let mut best: Option<DepotPlan> = None;
@@ -696,6 +730,8 @@ fn plan_next_depot_with(
 
         let plan = DepotPlan {
             candidate,
+            port: false,
+            fruit: Vec::new(),
             path,
             origin_capital,
             path_cost,
@@ -881,6 +917,7 @@ pub(super) fn find_stranded_port_target(game: &GameState, nation_id: NationId) -
         cfg,
         &nation.researched_techs,
         &game.game_data,
+        &HashSet::new(),
     );
 
     let reach = crate::turn::nation_rail_reach(game, nation_id);
@@ -1051,7 +1088,10 @@ fn coverage_around(
 /// order. The edge model derives remaining work from consecutive pairs, so
 /// the path keeps every node (including already-linked hexes and the seed) —
 /// no built-hex filtering.
-fn reconstruct_path(prev: &HashMap<HexCoord, HexCoord>, candidate: HexCoord) -> Vec<HexCoord> {
+pub(super) fn reconstruct_path(
+    prev: &HashMap<HexCoord, HexCoord>,
+    candidate: HexCoord,
+) -> Vec<HexCoord> {
     let mut path: Vec<HexCoord> = vec![candidate];
     let mut c = candidate;
     while let Some(&p) = prev.get(&c) {
@@ -1098,13 +1138,14 @@ fn net_score(coverage_value: u32, path_cost: Money, cfg: &crate::data::GameConfi
 /// - `source_of`: which seed each hex was reached from. Used by the depot
 ///   planner (card #132) to tag every candidate with the nearest country
 ///   capital so the `DepotPlan.origin_capital` is always the correct anchor.
-fn dijkstra_from_seeds(
+pub(super) fn dijkstra_from_seeds(
     hex_map: &HexMap,
     seeds: &HashSet<HexCoord>,
     owned_hexes: &HashSet<HexCoord>,
     cfg: &crate::data::GameConfig,
     researched_techs: &[crate::events::TechId],
     game_data: &crate::data::GameData,
+    blocked_starts: &HashSet<HexCoord>,
 ) -> (
     HashMap<HexCoord, i64>,
     HashMap<HexCoord, HexCoord>,
@@ -1152,6 +1193,9 @@ fn dijkstra_from_seeds(
             let edge_cost = if link_exists {
                 0i64
             } else {
+                if blocked_starts.contains(&current) {
+                    continue;
+                }
                 let both_enabled = crate::map::infrastructure::rail_terrain_enabled(
                     current_terrain,
                     researched_techs,
@@ -3024,6 +3068,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate: a,
             origin_capital: capital,
             turn_committed: 1,
@@ -3060,6 +3105,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate: a,
             origin_capital: capital,
             turn_committed: 1,
@@ -3091,6 +3137,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate: off_map,
             origin_capital: capital,
             turn_committed: 1,
@@ -3284,6 +3331,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate,
             origin_capital: capital,
             turn_committed: 1,
@@ -3329,6 +3377,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate: plan1.candidate,
             origin_capital: plan1.origin_capital,
             turn_committed: 1,
@@ -3929,6 +3978,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate: cand,
             origin_capital: capital,
             turn_committed: 1,
@@ -4026,6 +4076,7 @@ mod tests {
             .diplomacy
             .ai_priority_state
             .committed_infra_target = Some(crate::nation::CommittedInfraTarget {
+            port: false,
             candidate: a,
             origin_capital: capital,
             turn_committed: 1,

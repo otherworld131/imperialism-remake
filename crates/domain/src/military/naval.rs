@@ -234,102 +234,84 @@ pub fn compute_blockaded_ports(
     game: &GameState,
     nation_id: NationId,
 ) -> std::collections::HashSet<crate::hex::HexCoord> {
-    use std::collections::{HashMap, HashSet};
-
-    let mut out: HashSet<crate::hex::HexCoord> = HashSet::new();
-    if game.world.sea_zones.is_empty() {
-        return out;
-    }
+    let blocked_zones = blockaded_ocean_zones(game, nation_id);
     let Some(nation) = game.get_nation(nation_id) else {
-        return out;
+        return Default::default();
     };
-    if nation.diplomacy.is_in_anarchy {
-        return out;
+    if blocked_zones.is_empty() {
+        return Default::default();
     }
 
-    // Per-zone enemy warship counts (only zones that hold a hostile ship).
-    let mut hostile_per_zone: HashMap<SeaZoneId, u32> = HashMap::new();
-    for other in &game.world.nations {
-        if other.id == nation_id || other.diplomacy.is_in_anarchy {
-            continue;
-        }
-        let hostile = game
-            .world
-            .diplomacy
-            .get_relation(nation_id, other.id)
-            .is_some_and(|r| r.hostilities_active_on(game.turn));
-        if !hostile {
-            continue;
-        }
-        for ship in &other.military.warships {
-            if let Some(zid) = ship.sea_zone {
-                *hostile_per_zone.entry(zid).or_insert(0) += 1;
-            }
-        }
-    }
-    if hostile_per_zone.is_empty() {
-        return out;
-    }
-
-    // Per-zone friendly warship counts.
-    let mut friendly_per_zone: HashMap<SeaZoneId, u32> = HashMap::new();
-    for ship in &nation.military.warships {
-        if let Some(zid) = ship.sea_zone {
-            *friendly_per_zone.entry(zid).or_insert(0) += 1;
-        }
-    }
-
-    // For each owned province, walk every tile that acts as a port (built
-    // port, or country-capital adjacent to sea). Mark blockaded if any
-    // adjacent ocean zone has hostile ships and zero friendlies.
-    for &pid in &nation.province_ids {
-        let Some(province) = game.get_province(pid) else {
-            continue;
-        };
-        for &tile_coord in &province.tiles {
-            let Some(tile) = game.world.hex_map.get_tile(tile_coord) else {
-                continue;
+    nation
+        .province_ids
+        .iter()
+        .filter_map(|&id| game.get_province(id))
+        .flat_map(|p| p.tiles.iter().copied())
+        .filter(|&coord| {
+            let Some(tile) = game.world.hex_map.get_tile(coord) else {
+                return false;
             };
-            let acts_as_port = tile.infrastructure.has_port
+            let is_port = tile.infrastructure.has_port
                 || (tile.is_country_capital
-                    && tile_coord.neighbors().iter().any(|n| {
+                    && coord.neighbors().iter().any(|neighbor| {
                         game.world
                             .hex_map
-                            .get_tile(*n)
+                            .get_tile(*neighbor)
                             .is_some_and(|t| !t.terrain().is_land())
                     }));
-            if !acts_as_port {
-                continue;
-            }
-            let zones = crate::map::sea_zones::ocean_zones_adjacent_to_hex(
-                &game.world.sea_zones,
-                tile_coord,
-            );
-            if zones.is_empty() {
-                continue;
-            }
-            // F-002 review fix: a port is blockaded only when it has no open
-            // ocean approach — i.e. EVERY adjacent zone is hostile-undefended
-            // and at least one zone actually has hostile fleet presence. A
-            // port touching two zones with one open lane stays connected.
-            let any_hostile_present = zones
-                .iter()
-                .any(|zid| hostile_per_zone.get(zid).copied().unwrap_or(0) > 0);
-            if !any_hostile_present {
-                continue;
-            }
-            let all_zones_blockaded = zones.iter().all(|zid| {
-                let hostile = hostile_per_zone.get(zid).copied().unwrap_or(0);
-                let friendly = friendly_per_zone.get(zid).copied().unwrap_or(0);
-                hostile > 0 && friendly == 0
-            });
-            if all_zones_blockaded {
-                out.insert(tile_coord);
-            }
-        }
-    }
+            is_port && port_approaches_blockaded(game, coord, &blocked_zones)
+        })
+        .collect()
+}
 
-    out
+pub(crate) fn blockaded_ocean_zones(
+    game: &GameState,
+    nation_id: NationId,
+) -> std::collections::HashSet<SeaZoneId> {
+    let Some(nation) = game.get_nation(nation_id) else {
+        return Default::default();
+    };
+    if game.world.sea_zones.is_empty() || nation.diplomacy.is_in_anarchy {
+        return Default::default();
+    }
+    let friendly: std::collections::HashSet<_> = nation
+        .military
+        .warships
+        .iter()
+        .filter_map(|ship| ship.sea_zone)
+        .collect();
+    game.world
+        .nations
+        .iter()
+        .filter(|other| other.id != nation_id && !other.diplomacy.is_in_anarchy)
+        .filter(|other| {
+            game.world
+                .diplomacy
+                .get_relation(nation_id, other.id)
+                .is_some_and(|r| r.hostilities_active_on(game.turn))
+        })
+        .flat_map(|other| {
+            other
+                .military
+                .warships
+                .iter()
+                .filter_map(|ship| ship.sea_zone)
+        })
+        .filter(|zone| !friendly.contains(zone))
+        .collect()
+}
+
+pub(crate) fn port_approaches_blockaded(
+    game: &GameState,
+    coord: crate::hex::HexCoord,
+    blocked_zones: &std::collections::HashSet<SeaZoneId>,
+) -> bool {
+    if blocked_zones.is_empty() {
+        return false;
+    }
+    let approaches =
+        crate::map::sea_zones::ocean_zones_adjacent_to_hex(&game.world.sea_zones, coord);
+    !approaches.is_empty() && approaches.iter().all(|zone| blocked_zones.contains(zone))
 }
 
 /// Perform naval reconnaissance: estimate enemy ground forces.

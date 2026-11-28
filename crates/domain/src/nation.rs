@@ -896,6 +896,7 @@ pub struct AiPriorityState {
 /// "reached" or "unreachable".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommittedInfraTarget {
+    pub port: bool,
     pub candidate: crate::hex::HexCoord,
     pub origin_capital: crate::hex::HexCoord,
     pub turn_committed: u32,

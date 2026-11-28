@@ -14,7 +14,6 @@ use crate::economy::civilians::{BuildTask, Civilian, CivilianType};
 use crate::game_state::GameState;
 use crate::hex::HexCoord;
 use crate::military::units::{ArmyUnit, ArmyUnitType};
-use crate::turn::connected_provinces;
 use crate::types::*;
 
 use super::common::{AiPersonality, PersonalityConfig, get_personality, lua_or};
@@ -82,11 +81,9 @@ pub(crate) fn ai_scored_spending(
     // is "lost" if it no longer exists or has zero provinces.
     refresh_priority_targets(game, nation_id, personality);
 
-    // Precompute province connectivity once (avoids per-province BFS each iteration)
-    let mut connected = connected_provinces(game, nation_id);
     // Cache the depot plan — computing it is O(owned_hexes × Dijkstra) and
     // would dominate runtime if we re-ran it every spending-loop iteration.
-    // It only changes after Infrastructure executes.
+    // Each accepted order removes its plan from this turn's queue.
     //
     // Card #132: run the planner and persist any commitment changes so the
     // engineer sees a stable target turn over turn. `KeepCommitment` means
@@ -99,12 +96,6 @@ pub(crate) fn ai_scored_spending(
     // on army size relative to other GPs.
     let military_priority = is_military_priority(game, nation_id);
     let current_turn = game.turn.0;
-    // If an Infrastructure pick fails to start a build (e.g. the plan's next
-    // hex is blocked by another civilian, unowned, or unaffordable at order
-    // time), skip Infrastructure for the rest of this turn to avoid the
-    // spending loop spinning on a no-op until it hits the iteration cap.
-    let mut infra_blocked_this_turn = false;
-
     // Safety limit: max 20 spending actions per turn to prevent infinite loops
     for _iteration in 0..20 {
         let treasury = match game.get_nation(nation_id) {
@@ -137,13 +128,7 @@ pub(crate) fn ai_scored_spending(
                 options.push(opt);
             }
         }
-        if let Some(mut opt) = score_infrastructure(
-            game,
-            nation_id,
-            &weights,
-            &depot_plans,
-            infra_blocked_this_turn,
-        ) {
+        if let Some(mut opt) = score_infrastructure(game, nation_id, &weights, &depot_plans) {
             opt.score += backlog_bonus(
                 game,
                 nation_id,
@@ -178,7 +163,7 @@ pub(crate) fn ai_scored_spending(
         // other categories.
         let saving_for_depot = depot_plans
             .iter()
-            .any(|p| p.is_fully_railed(&game.world.hex_map))
+            .any(|p| !p.port && p.is_fully_railed(&game.world.hex_map))
             && {
                 let nation = game.get_nation(nation_id);
                 let any_idle_engineer = nation.is_some_and(|n| {
@@ -243,77 +228,28 @@ pub(crate) fn ai_scored_spending(
                         best.cost.as_dollars()
                     );
                 }
-                // Snapshot engineer state before executing Infrastructure to
-                // detect whether the execute actually started a *new* build.
-                // Count working engineers (not just any-working) so multi-
-                // engineer parallelism is detected correctly: a second
-                // engineer transitioning to working still grows the count.
-                let engineer_working_count_before = if cat == SpendingCategory::Infrastructure {
-                    game.get_nation(nation_id).map(|n| {
-                        n.military
-                            .civilians
-                            .iter()
-                            .filter(|c| c.civilian_type == CivilianType::Engineer && c.working)
-                            .count()
-                    })
-                } else {
-                    None
-                };
                 let treasury_before = game.get_nation(nation_id).map(|n| n.economy.treasury);
-                execute_with_plan(game, nation_id, cat, actions, &connected, &depot_plans);
+                let infra_progress = execute_with_plan(
+                    game,
+                    nation_id,
+                    cat,
+                    actions,
+                    &mut depot_plans,
+                    weights.reserve,
+                );
                 let treasury_after = game.get_nation(nation_id).map(|n| n.economy.treasury);
                 let treasury_changed = treasury_before != treasury_after;
-                // For Military, only count as invested when a unit was actually
-                // purchased (treasury changed). Skipped executions (no arms/oil/
-                // labor) must not reset the backlog counter.
-                if (cat != SpendingCategory::Military || treasury_changed)
-                    && let Some(nation) = game.get_nation_mut(nation_id)
-                {
+                let invested = match cat {
+                    SpendingCategory::Military => treasury_changed,
+                    SpendingCategory::Infrastructure => infra_progress,
+                    _ => true,
+                };
+                if invested && let Some(nation) = game.get_nation_mut(nation_id) {
                     nation
                         .diplomacy
                         .ai_priority_state
                         .last_invest_turn
                         .insert(cat, current_turn);
-                }
-                // Infrastructure mutates the rail network and potentially the
-                // engineer's state, so recompute connectivity + plan cache.
-                if cat == SpendingCategory::Infrastructure {
-                    connected = connected_provinces(game, nation_id);
-                    depot_plans = refresh_infra_commitments(game, nation_id, weights.reserve);
-                    // If the engineer did not transition from idle to working
-                    // AND the treasury wasn't spent (engineer hire), the
-                    // execute was a silent no-op: the next hex is blocked,
-                    // unowned, or unaffordable. Skip infra for the rest of
-                    // this turn to prevent the loop from spinning on it.
-                    let engineer_working_count_after = game
-                        .get_nation(nation_id)
-                        .map(|n| {
-                            n.military
-                                .civilians
-                                .iter()
-                                .filter(|c| c.civilian_type == CivilianType::Engineer && c.working)
-                                .count()
-                        })
-                        .unwrap_or(0);
-                    let engineer_transitioned = engineer_working_count_before
-                        .is_some_and(|before| engineer_working_count_after > before);
-                    if !engineer_transitioned && !treasury_changed {
-                        if game.ai_debug {
-                            let name = game
-                                .get_nation(nation_id)
-                                .map(|n| n.name.as_str())
-                                .unwrap_or("?");
-                            eprintln!(
-                                "[AI:{}:infra] blocked_this_turn engineer_working_before={:?} engineer_working_after={} treasury_changed={} plan_present={}",
-                                name,
-                                engineer_working_count_before,
-                                engineer_working_count_after,
-                                treasury_changed,
-                                !depot_plans.is_empty()
-                            );
-                        }
-                        infra_blocked_this_turn = true;
-                    }
                 }
             }
             _ => break,
@@ -354,6 +290,7 @@ fn apply_plan_outcome(
         super::economy::PlanOutcome::Fresh(Some(plan)) => {
             nation.diplomacy.ai_priority_state.committed_infra_target =
                 Some(crate::nation::CommittedInfraTarget {
+                    port: false,
                     candidate: plan.candidate,
                     origin_capital: plan.origin_capital,
                     turn_committed: current_turn,
@@ -432,35 +369,140 @@ fn refresh_infra_commitments(
         })
         .unwrap_or_default();
 
-    let mut plans: Vec<super::economy::DepotPlan> = Vec::new();
-    let mut kept_commitments: Vec<crate::nation::CommittedInfraTarget> = Vec::new();
-    let mut excluded: HashSet<HexCoord> = HashSet::new();
-    // Trello #426: every commitment we've already decided to keep this
-    // refresh has its 1-hex radius treated as already-covered by subsequent
-    // calls, so we don't pick a second depot whose coverage entirely
-    // overlaps the first.
-    let mut planned_centers: HashSet<HexCoord> = HashSet::new();
+    let mut plans = Vec::new();
+    let mut excluded = HashSet::new();
+    let mut planned_centers = HashSet::new();
+    let mut queued_fruit = HashSet::new();
+    let mut fruit_routes = super::fruit_routes::plan(game, nation_id, reserve);
+    let mut unmet = fruit_routes.as_ref().map_or(0, |routes| routes.unmet);
+    let mut deferred = Vec::new();
 
-    for commitment in commitments.into_iter().take(desired) {
-        let outcome = super::economy::plan_next_depot_excluding(
-            game,
-            nation_id,
-            Some(&commitment),
-            &excluded,
-            &planned_centers,
-        );
-        if let Some(plan) = outcome.as_plan() {
-            excluded.insert(plan.candidate);
-            planned_centers.insert(plan.candidate);
-            kept_commitments.push(crate::nation::CommittedInfraTarget {
-                candidate: plan.candidate,
-                origin_capital: plan.origin_capital,
-                turn_committed: commitment.turn_committed,
-            });
-            plans.push(plan.clone());
+    for commitment in commitments.iter().take(desired) {
+        let meal = fruit_routes.as_ref().and_then(|routes| {
+            routes
+                .plans
+                .iter()
+                .find(|plan| plan.candidate == commitment.candidate && plan.port == commitment.port)
+        });
+        let port = commitment
+            .port
+            .then_some(commitment.candidate)
+            .filter(|&coord| {
+                game.world.hex_map.get_tile(coord).is_some_and(|tile| {
+                    !tile.infrastructure.has_port
+                        && tile
+                            .province_id
+                            .and_then(|id| game.get_province(id))
+                            .is_some_and(|p| p.owner == nation_id)
+                })
+            })
+            .map(super::economy::DepotPlan::port_at);
+        let ordinary = (meal.is_none() && !commitment.port).then(|| {
+            super::economy::plan_next_depot_excluding(
+                game,
+                nation_id,
+                Some(commitment),
+                &excluded,
+                &planned_centers,
+            )
+        });
+        let candidate = meal.or(port.as_ref()).or_else(|| {
+            ordinary.as_ref().and_then(|outcome| match outcome {
+                super::economy::PlanOutcome::KeepCommitment(plan) => Some(plan),
+                _ => None,
+            })
+        });
+        let Some(plan) = candidate else { continue };
+        let (start, task) = plan.next_step(&game.world.hex_map);
+        let active = game.get_nation(nation_id).is_some_and(|n| {
+            n.military.civilians.iter().any(|c| {
+                c.civilian_type == CivilianType::Engineer
+                    && c.position == Some(start)
+                    && (!c.working || c.build_task == Some(task))
+            })
+        });
+        if !active && unmet > 0 {
+            deferred.push(plan.clone());
+            continue;
         }
+        if !excluded.insert(plan.candidate) {
+            continue;
+        }
+        if !plan.port {
+            planned_centers.insert(plan.candidate);
+        }
+        for &(orchard, quantity) in &plan.fruit {
+            if queued_fruit.insert(orchard) {
+                unmet = unmet.saturating_sub(quantity);
+            }
+        }
+        plans.push(plan.clone());
     }
 
+    while plans.len() < desired && unmet > 0 {
+        let Some(routes) = fruit_routes.as_mut() else {
+            break;
+        };
+        let best = routes
+            .plans
+            .iter()
+            .enumerate()
+            .filter(|(_, plan)| !excluded.contains(&plan.candidate))
+            .filter(|(_, plan)| {
+                let (coord, task) = plan.next_step(&game.world.hex_map);
+                engineer_order(game, nation_id, coord, task, reserve).is_some()
+            })
+            .filter_map(|(index, plan)| {
+                let gain = plan
+                    .fruit
+                    .iter()
+                    .filter(|(hex, _)| !queued_fruit.contains(hex))
+                    .map(|(_, quantity)| quantity)
+                    .sum::<u32>()
+                    .min(unmet);
+                (gain > 0).then(|| {
+                    (
+                        super::fruit_routes::project_key(game, nation_id, plan, gain),
+                        index,
+                    )
+                })
+            })
+            .min();
+        let Some((_, index)) = best else { break };
+        let plan = routes.plans.swap_remove(index);
+        let gain = plan
+            .fruit
+            .iter()
+            .filter(|(hex, _)| queued_fruit.insert(*hex))
+            .map(|(_, quantity)| quantity)
+            .sum::<u32>()
+            .min(unmet);
+        unmet -= gain;
+        excluded.insert(plan.candidate);
+        if !plan.port {
+            planned_centers.insert(plan.candidate);
+        }
+        if game.ai_debug {
+            let nation = game.get_nation(nation_id).expect("planner has a nation");
+            eprintln!(
+                "[AI:{}:infra-plan] worker fruit project at {:?} port={} gain={}",
+                nation.name, plan.candidate, plan.port, gain
+            );
+        }
+        plans.push(plan);
+    }
+
+    for plan in deferred {
+        if plans.len() == desired {
+            break;
+        }
+        if excluded.insert(plan.candidate) {
+            if !plan.port {
+                planned_centers.insert(plan.candidate);
+            }
+            plans.push(plan);
+        }
+    }
     while plans.len() < desired {
         let outcome = super::economy::plan_next_depot_excluding(
             game,
@@ -474,13 +516,29 @@ fn refresh_infra_commitments(
         };
         excluded.insert(plan.candidate);
         planned_centers.insert(plan.candidate);
-        kept_commitments.push(crate::nation::CommittedInfraTarget {
-            candidate: plan.candidate,
-            origin_capital: plan.origin_capital,
-            turn_committed: game.turn.0,
-        });
         plans.push(plan);
     }
+
+    if plans.is_empty()
+        && let Some(port) = super::economy::find_stranded_port_target(game, nation_id)
+    {
+        plans.push(super::economy::DepotPlan::port_at(port));
+    }
+    let kept_commitments: Vec<_> = plans
+        .iter()
+        .map(|plan| {
+            let turn_committed = commitments
+                .iter()
+                .find(|c| c.candidate == plan.candidate && c.port == plan.port)
+                .map_or(game.turn.0, |c| c.turn_committed);
+            crate::nation::CommittedInfraTarget {
+                port: plan.port,
+                candidate: plan.candidate,
+                origin_capital: plan.origin_capital,
+                turn_committed,
+            }
+        })
+        .collect();
 
     if let Some(nation) = game.get_nation_mut(nation_id) {
         nation.diplomacy.ai_priority_state.committed_infra_target =
@@ -494,43 +552,26 @@ fn refresh_infra_commitments(
     plans
 }
 
-fn remove_infra_commitment(game: &mut GameState, nation_id: NationId, candidate: HexCoord) {
+fn replace_depot_with_port(
+    game: &mut GameState,
+    nation_id: NationId,
+    depot: HexCoord,
+    port: HexCoord,
+) {
     let Some(nation) = game.get_nation_mut(nation_id) else {
         return;
     };
-    if nation
-        .diplomacy
-        .ai_priority_state
+    let priority = &mut nation.diplomacy.ai_priority_state;
+    if let Some(commitment) = priority
         .committed_infra_target
-        .as_ref()
-        .is_some_and(|t| t.candidate == candidate)
+        .iter_mut()
+        .chain(&mut priority.additional_committed_infra_targets)
+        .find(|commitment| commitment.candidate == depot && !commitment.port)
     {
-        let replacement = nation
-            .diplomacy
-            .ai_priority_state
-            .additional_committed_infra_targets
-            .first()
-            .cloned();
-        nation.diplomacy.ai_priority_state.committed_infra_target = replacement;
-        if !nation
-            .diplomacy
-            .ai_priority_state
-            .additional_committed_infra_targets
-            .is_empty()
-        {
-            nation
-                .diplomacy
-                .ai_priority_state
-                .additional_committed_infra_targets
-                .remove(0);
-        }
-        return;
+        commitment.candidate = port;
+        commitment.origin_capital = port;
+        commitment.port = true;
     }
-    nation
-        .diplomacy
-        .ai_priority_state
-        .additional_committed_infra_targets
-        .retain(|t| t.candidate != candidate);
 }
 
 // ── Scoring functions ────────────────────────────────────────────
@@ -795,85 +836,21 @@ fn score_infrastructure(
     nation_id: NationId,
     weights: &SpendingWeights,
     plans: &[super::economy::DepotPlan],
-    infra_blocked: bool,
 ) -> Option<ScoredAction> {
-    // Infrastructure already attempted this turn and failed to start a build
-    // (e.g., next hex blocked by a civilian, unowned, or unaffordable).
-    // Skip for the rest of the turn so the spending loop doesn't spin.
-    if infra_blocked {
-        return None;
-    }
-    let nation = game.get_nation(nation_id)?;
-    // We can only progress infrastructure if there's at least one idle
-    // engineer. With multiple engineers, the others may be busy mid-build
-    // — that's fine, the executor will pick an idle one. Returning None
-    // only when *no* engineer is idle prevents infinite infra picks while
-    // still letting parallelism work when the AI has staff to spare.
-    let any_idle_engineer =
-        nation.military.civilians.iter().any(|c| {
-            c.civilian_type == CivilianType::Engineer && !c.working && c.turns_remaining == 0
-        });
-    if !any_idle_engineer {
-        return None;
-    }
-
-    let cfg = &game.game_data.game_config;
-
-    // No depot plan: check whether there's a stranded coastal province that
-    // can only be reached by sea. If so, score a port build at that cost.
-    if plans.is_empty() {
-        super::economy::find_stranded_port_target(game, nation_id)?;
-        let port_cost = Money::dollars(cfg.port_cost);
-        nation.economy.treasury.checked_sub(port_cost)?;
-        let score = 10.0_f64 * weights.economy_weight;
-        return Some(ScoredAction {
-            category: SpendingCategory::Infrastructure,
-            score,
-            cost: port_cost,
-        });
-    }
-
-    // Planner picks the best depot candidate. No plan → no infrastructure need.
-    let plan = plans.first()?;
-
-    // Minimum cost the AI can afford right now to keep progressing: the
-    // next unbuilt edge's average cost, or the depot cost if every edge on
-    // the path is already laid.
-    let next_cost = match plan.first_unbuilt_edge(&game.world.hex_map) {
-        Some((a, b)) => {
-            let terrains = game
-                .world
-                .hex_map
-                .get_tile(a)
-                .map(|t| t.terrain())
-                .zip(game.world.hex_map.get_tile(b).map(|t| t.terrain()));
-            terrains
-                .and_then(|(ta, tb)| crate::map::infrastructure::rail_link_cost(ta, tb, cfg))
-                .unwrap_or_else(|| Money::dollars(cfg.railroad_cost_grassland))
-        }
-        None => Money::dollars(cfg.depot_cost),
-    };
-    nation.economy.treasury.checked_sub(next_cost)?;
-
-    // Priority = normalised net_score, clamped to a positive floor so the
-    // AI always invests in infrastructure when a candidate exists — even if
-    // the cost/benefit doesn't "pay back" strictly within the horizon.
-    // (Depots last the whole game; any coverage is a durable asset.)
+    let (order, plan_index, _) =
+        next_infrastructure_order(game, nation_id, plans, weights.reserve)?;
+    let plan = &plans[plan_index];
     let normalised = (plan.net_score / 10.0).max(10.0);
-    // Card #217: early-game bias — connecting an L0 tile produces yield
-    // immediately, while improving a disconnected tile produces nothing
-    // until rail catches up. For the first N turns, lean toward rail.
-    let early_bias = if game.turn.0 < cfg.infra_early_game_bias_turns {
+    let cfg = &game.game_data.game_config;
+    let early_bias = if !plan.port && game.turn.0 < cfg.infra_early_game_bias_turns {
         cfg.infra_early_game_bias
     } else {
         1.0
     };
-    let score = normalised * weights.economy_weight * early_bias;
-
     Some(ScoredAction {
         category: SpendingCategory::Infrastructure,
-        score,
-        cost: next_cost,
+        score: normalised * weights.economy_weight * early_bias,
+        cost: order.cost,
     })
 }
 
@@ -1380,12 +1357,14 @@ fn execute_with_plan(
     nation_id: NationId,
     category: SpendingCategory,
     actions: &mut Vec<super::AiAction>,
-    _connected: &HashSet<ProvinceId>,
-    plans: &[super::economy::DepotPlan],
-) {
+    plans: &mut Vec<super::economy::DepotPlan>,
+    reserve: Money,
+) -> bool {
     match category {
         SpendingCategory::Military => execute_military(game, nation_id, actions),
-        SpendingCategory::Infrastructure => execute_infrastructure(game, nation_id, plans),
+        SpendingCategory::Infrastructure => {
+            return execute_infrastructure(game, nation_id, plans, reserve);
+        }
         // Consulate/Embassy are handled by ai_diplomatic_mop_up, not the scored loop.
         SpendingCategory::Consulate => execute_consulate(game, nation_id),
         SpendingCategory::Embassy => execute_embassy(game, nation_id),
@@ -1393,6 +1372,7 @@ fn execute_with_plan(
         SpendingCategory::HireImprover => execute_hire_improver(game, nation_id),
         SpendingCategory::Warship => execute_warship(game, nation_id, actions),
     }
+    false
 }
 
 fn execute_hire_engineer(game: &mut GameState, nation_id: NationId) {
@@ -1667,429 +1647,178 @@ fn execute_warship(game: &mut GameState, nation_id: NationId, actions: &mut Vec<
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EngineerTaskStart {
-    Started,
-    AssignedConflict,
-    NotOwned,
-    Unaffordable,
-    InvalidTarget,
+struct EngineerOrder {
+    index: usize,
+    coord: HexCoord,
+    task: BuildTask,
+    cost: Money,
 }
 
-/// AI infrastructure step: drive (or hire) an Engineer civilian along one of
-/// the currently committed depot plans.
 fn execute_infrastructure(
     game: &mut GameState,
     nation_id: NationId,
-    plans: &[super::economy::DepotPlan],
-) {
-    let cfg = game.game_data.game_config.clone();
-
-    let nation = match game.get_nation(nation_id) {
-        Some(n) => n,
-        None => return,
+    plans: &mut Vec<super::economy::DepotPlan>,
+    reserve: Money,
+) -> bool {
+    let Some((order, plan, substitute_port)) =
+        next_infrastructure_order(game, nation_id, plans, reserve)
+    else {
+        return false;
     };
-    let capital_pid = nation.capital_province_id;
-    let capital_tile = match game.get_province(capital_pid) {
-        Some(p) => p.capital_tile,
-        None => return,
+    let completed_order = plans.remove(plan);
+    if substitute_port {
+        replace_depot_with_port(game, nation_id, completed_order.candidate, order.coord);
+    }
+
+    let EngineerOrder {
+        index,
+        coord,
+        task,
+        cost,
+    } = order;
+    let nation = game.get_nation(nation_id).expect("engineer has an owner");
+    let (id, previous) = {
+        let engineer = &nation.military.civilians[index];
+        (engineer.id, engineer.position)
     };
-    let nation_name = if game.ai_debug {
-        nation.name.clone()
-    } else {
-        String::new()
-    };
-
-    // Pick an *idle* engineer so multiple engineers can build in parallel
-    // (one rail/depot per engineer per turn). Falls back to the hire path
-    // only when the nation has zero engineers; if the nation has engineers
-    // but all are busy, score_infrastructure already returned None and we
-    // wouldn't be here.
-    let engineer_idx = nation.military.civilians.iter().position(|c| {
-        c.civilian_type == CivilianType::Engineer && !c.working && c.turns_remaining == 0
-    });
-
-    let any_engineer_present = nation
-        .military
-        .civilians
-        .iter()
-        .any(|c| c.civilian_type == CivilianType::Engineer);
-
-    let engineer_idx = match engineer_idx {
-        Some(idx) => idx,
-        None if any_engineer_present => {
-            // Have engineer(s) but none idle — nothing for us to start now.
-            // (score_infrastructure should have prevented this; defensive.)
-            if game.ai_debug {
-                eprintln!("[AI:{}:infra] no idle engineer available", nation_name);
-            }
-            return;
-        }
-        None => {
-            let civilian_costs_expert = cfg.civilian_costs_expert;
-            let cost = CivilianType::Engineer.creation_cost(&cfg);
-            {
-                let nation = match game.get_nation(nation_id) {
-                    Some(n) => n,
-                    None => return,
-                };
-                if civilian_costs_expert && nation.economy.labor.expert == 0 {
-                    return;
-                }
-                if !nation.chain_labor_gate_passes(&cfg) {
-                    return;
-                }
-                if nation.economy.treasury.checked_sub(cost).is_none() {
-                    return;
-                }
-            }
-            // Allocate ID before the mutable borrow.
-            let civ_id = game.alloc_unit_id();
-            if let Some(nation) = game.get_nation_mut(nation_id) {
-                nation.economy.treasury -= cost;
-                if civilian_costs_expert {
-                    nation.economy.labor.expert -= 1;
-                }
-                nation.military.civilians.push(Civilian::new(
-                    civ_id,
-                    CivilianType::Engineer,
-                    nation_id,
-                ));
-            }
-            game.transient.pending_ai_cash_spending.push((
-                nation_id,
-                crate::economy::ledger::CashSink::AiCivilianBuild,
-                cost,
-                None,
-            ));
-            if game.ai_debug {
-                eprintln!("[AI:{}:infra] hired engineer", nation_name);
-            }
-            return;
-        }
-    };
-
-    // Province-loss resilience: if the engineer is sitting on a hex the nation
-    // no longer owns, clear its position (will redeploy this turn).
-    {
-        let owned_hexes: HashSet<HexCoord> = game
-            .world
-            .provinces
-            .iter()
-            .filter(|p| p.owner == nation_id)
-            .flat_map(|p| p.tiles.iter().copied())
-            .collect();
-        let stranded = {
-            let nation = match game.get_nation(nation_id) {
-                Some(n) => n,
-                None => return,
-            };
-            let civ = &nation.military.civilians[engineer_idx];
-            civ.position.is_some_and(|p| !owned_hexes.contains(&p))
-        };
-        if stranded {
-            let (civ_id, old_pos) = {
-                let civ = &game.get_nation(nation_id).unwrap().military.civilians[engineer_idx];
-                (civ.id, civ.position)
-            };
-            if let Some(pos) = old_pos
-                && let Some(tile) = game.world.hex_map.get_tile_mut(pos)
-                && tile.assigned_civilian == Some(civ_id)
-            {
-                tile.assigned_civilian = None;
-            }
-            if let Some(nation) = game.get_nation_mut(nation_id) {
-                let civ = &mut nation.military.civilians[engineer_idx];
-                civ.position = None;
-                civ.working = false;
-                civ.turns_remaining = 0;
-                civ.build_task = None;
-            }
-            if game.ai_debug {
-                eprintln!("[AI:{}:infra] recalled stranded engineer", nation_name);
-            }
-        }
-    }
-
-    // If the engineer is still working, let the turn processor finish it.
-    if let Some(nation) = game.get_nation(nation_id)
-        && nation.military.civilians[engineer_idx].working
-    {
-        return;
-    }
-
-    // Use the cached plans from the spending loop. If none exist, check for
-    // stranded coastal provinces that are tech-blocked from rail.
-    if plans.is_empty() {
-        if let Some(port_coord) = super::economy::find_stranded_port_target(game, nation_id) {
-            if game.ai_debug {
-                eprintln!(
-                    "[AI:{}:infra] no depot plan, trying stranded port at ({}, {})",
-                    nation_name, port_coord.q, port_coord.r
-                );
-            }
-            let _ = start_engineer_task(
-                game,
-                nation_id,
-                engineer_idx,
-                port_coord,
-                BuildTask::Port,
-                &cfg,
-            );
-        } else if game.ai_debug {
-            eprintln!(
-                "[AI:{}:infra] no depot plan and no stranded port target",
-                nation_name
-            );
-        }
-        return;
-    }
-
-    // Where is the engineer? Default to capital if undeployed (used only for
-    // AI-debug logging — routing is edge-driven off the plan path).
-    let engineer_pos = game
-        .get_nation(nation_id)
-        .and_then(|n| n.military.civilians[engineer_idx].position)
-        .unwrap_or(capital_tile);
-
-    for plan in plans {
-        // Card #421: before committing to depot+rail, check whether building a
-        // port instead would connect the target province more cheaply / faster.
-        if let Some(port_coord) = find_port_alternative(game, nation_id, plan, &cfg) {
-            remove_infra_commitment(game, nation_id, plan.candidate);
-            if game.ai_debug {
-                eprintln!(
-                    "[AI:{}:infra] using port alternative at ({}, {}) instead of depot candidate=({}, {}) path_len={}",
-                    nation_name,
-                    port_coord.q,
-                    port_coord.r,
-                    plan.candidate.q,
-                    plan.candidate.r,
-                    plan.path.len()
-                );
-            }
-            if start_engineer_task(
-                game,
-                nation_id,
-                engineer_idx,
-                port_coord,
-                BuildTask::Port,
-                &cfg,
-            ) == EngineerTaskStart::Started
-            {
-                return;
-            }
-            continue;
-        }
-
-        // Edge model: the first consecutive path pair without a rail link is
-        // the next link to lay. `None` ⇒ every edge is built ⇒ the candidate
-        // is reached and it's time to drop the depot.
-        let attempt = match plan.first_unbuilt_edge(&game.world.hex_map) {
-            None => {
-                if game.ai_debug {
-                    eprintln!(
-                        "[AI:{}:infra] candidate already reached, starting depot at ({}, {})",
-                        nation_name, plan.candidate.q, plan.candidate.r
-                    );
-                }
-                start_engineer_task(
-                    game,
-                    nation_id,
-                    engineer_idx,
-                    plan.candidate,
-                    BuildTask::Depot,
-                    &cfg,
-                )
-            }
-            Some((from, to)) => {
-                // Lay the link from `from` to `to`. `start_engineer_task`
-                // starts the build when the engineer is already settled on
-                // `from` (card #495 gate: deployed, !arrived_this_turn), else
-                // it just deploys there this turn and the build begins next
-                // turn. After completion the turn processor auto-advances the
-                // engineer to `to`, so a multi-edge plan chains at 1 link/turn.
-                if game.ai_debug {
-                    eprintln!(
-                        "[AI:{}:infra] next unbuilt edge ({}, {})->({}, {}) engineer_pos=({}, {}) candidate=({}, {}) path_len={}",
-                        nation_name,
-                        from.q,
-                        from.r,
-                        to.q,
-                        to.r,
-                        engineer_pos.q,
-                        engineer_pos.r,
-                        plan.candidate.q,
-                        plan.candidate.r,
-                        plan.path.len()
-                    );
-                }
-                start_engineer_task(
-                    game,
-                    nation_id,
-                    engineer_idx,
-                    from,
-                    BuildTask::Railroad { to },
-                    &cfg,
-                )
-            }
-        };
-        if attempt == EngineerTaskStart::Started {
-            return;
-        }
-    }
-}
-
-/// Deploy the engineer to `coord` and begin `task` — or, when the engineer
-/// still has to move there, just deploy it this turn (the build starts next
-/// turn, card #495). Clears any prior tile assignment and sets
-/// `assigned_civilian` on the target tile.
-fn start_engineer_task(
-    game: &mut GameState,
-    nation_id: NationId,
-    engineer_idx: usize,
-    coord: HexCoord,
-    task: BuildTask,
-    cfg: &crate::data::GameConfig,
-) -> EngineerTaskStart {
-    let nation_name = if game.ai_debug {
-        game.get_nation(nation_id)
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| "?".to_string())
-    } else {
-        String::new()
-    };
-    // Clear old tile's assigned_civilian (if any).
-    let (civ_id, old_pos) = match game.get_nation(nation_id) {
-        Some(n) => (
-            n.military.civilians[engineer_idx].id,
-            n.military.civilians[engineer_idx].position,
-        ),
-        None => return EngineerTaskStart::InvalidTarget,
-    };
-    if let Some(old) = old_pos
-        && let Some(tile) = game.world.hex_map.get_tile_mut(old)
-        && tile.assigned_civilian == Some(civ_id)
-    {
-        tile.assigned_civilian = None;
-    }
-    // Target hex must be owned and empty of another civilian.
-    let owned = game
-        .world
-        .provinces
-        .iter()
-        .filter(|p| p.owner == nation_id)
-        .any(|p| p.tiles.contains(&coord));
-    if !owned {
-        if game.ai_debug {
-            eprintln!(
-                "[AI:{}:infra] start_task {:?} at ({}, {}) failed: target not owned",
-                nation_name, task, coord.q, coord.r
-            );
-        }
-        return EngineerTaskStart::NotOwned;
-    }
-    let current_assignee = game
-        .world
-        .hex_map
-        .get_tile(coord)
-        .and_then(|t| t.assigned_civilian);
-    // Occupancy check consults civilian positions too: a civilian that
-    // finished working sits on its tile with `assigned_civilian` already
-    // released by the turn processor.
-    let position_occupied = game.world.nations.iter().any(|n| {
-        n.military
-            .civilians
-            .iter()
-            .any(|c| c.id != civ_id && c.position == Some(coord))
-    });
-    let target_ok =
-        !position_occupied
-            && game.world.hex_map.get_tile(coord).is_some_and(|t| {
-                t.assigned_civilian.is_none() || t.assigned_civilian == Some(civ_id)
-            });
-    if !target_ok {
-        if game.ai_debug {
-            eprintln!(
-                "[AI:{}:infra] start_task {:?} at ({}, {}) failed: assigned_civilian={:?} self={}",
-                nation_name, task, coord.q, coord.r, current_assignee, civ_id.0
-            );
-        }
-        return EngineerTaskStart::AssignedConflict;
-    }
-    // Only start a task the nation can afford at completion time. Treasury is
-    // debited when the build finishes, so we guard at order time.
-    let cost = match task {
-        BuildTask::Railroad { to } => {
-            let terrain_a = match game.world.hex_map.get_tile(coord) {
-                Some(t) => t.terrain(),
-                None => return EngineerTaskStart::InvalidTarget,
-            };
-            let terrain_b = match game.world.hex_map.get_tile(to) {
-                Some(t) => t.terrain(),
-                None => return EngineerTaskStart::InvalidTarget,
-            };
-            match crate::map::infrastructure::rail_link_cost(terrain_a, terrain_b, cfg) {
-                Some(m) => m,
-                None => return EngineerTaskStart::InvalidTarget, // e.g. sea
-            }
-        }
-        BuildTask::Depot => Money::dollars(cfg.depot_cost),
-        BuildTask::Port => Money::dollars(cfg.port_cost),
-    };
-    let treasury = game
-        .get_nation(nation_id)
-        .map(|n| n.economy.treasury)
-        .unwrap_or(Money::ZERO);
-    if treasury.checked_sub(cost).is_none() {
-        if game.ai_debug {
-            eprintln!(
-                "[AI:{}:infra] start_task {:?} at ({}, {}) failed: treasury=${} cost=${}",
-                nation_name,
-                task,
-                coord.q,
-                coord.r,
-                treasury.as_dollars(),
-                cost.as_dollars()
-            );
-        }
-        return EngineerTaskStart::Unaffordable;
-    }
-    if let Some(tile) = game.world.hex_map.get_tile_mut(coord) {
-        tile.assigned_civilian = Some(civ_id);
-    }
-    // Card #495: placement turn ≠ build turn. An engineer already standing on
-    // the target hex (moved there last turn) starts the build; one that still
-    // has to move only travels this turn — next turn's plan finds it in place
-    // (idle, arrival flag cleared) and starts the task then. This is the same
-    // rule the player is under via `engineer_build`.
-    let mut moved_only = false;
-    if let Some(nation) = game.get_nation_mut(nation_id) {
-        let civ = &mut nation.military.civilians[engineer_idx];
-        if civ.position == Some(coord) && !civ.arrived_this_turn {
-            civ.start_build(task, cfg);
-        } else {
-            civ.deploy(coord);
-            moved_only = true;
-        }
-    }
     if game.ai_debug {
         eprintln!(
-            "[AI:{}:infra] start_task {:?} at ({}, {}) {} civ_id={} cost=${}",
-            nation_name,
+            "[AI:{}:infra] {:?} at ({}, {}) engineer={} cost=${} move={}",
+            nation.name,
             task,
             coord.q,
             coord.r,
-            if moved_only {
-                "moved engineer (build next turn)"
-            } else {
-                "success"
-            },
-            civ_id.0,
-            cost.as_dollars()
+            id.0,
+            cost.as_dollars(),
+            previous != Some(coord),
         );
     }
-    EngineerTaskStart::Started
+    if let Some(previous) = previous
+        && let Some(tile) = game.world.hex_map.get_tile_mut(previous)
+        && tile.assigned_civilian == Some(id)
+    {
+        tile.assigned_civilian = None;
+    }
+    if let Some(tile) = game.world.hex_map.get_tile_mut(coord) {
+        tile.assigned_civilian = Some(id);
+    }
+
+    let turns = task.turns_required(&game.game_data.game_config);
+    let engineer = &mut game
+        .get_nation_mut(nation_id)
+        .expect("engineer has an owner")
+        .military
+        .civilians[index];
+    // Placement consumes the engineer's order for this quarter.
+    if previous == Some(coord) {
+        engineer.build_task = Some(task);
+        engineer.start_work(turns);
+    } else {
+        engineer.deploy(coord);
+    }
+    true
+}
+
+fn engineer_available(civilian: &Civilian) -> bool {
+    civilian.civilian_type == CivilianType::Engineer
+        && !civilian.working
+        && civilian.turns_remaining == 0
+        && !civilian.arrived_this_turn
+}
+
+fn next_infrastructure_order(
+    game: &GameState,
+    nation_id: NationId,
+    plans: &[super::economy::DepotPlan],
+    reserve: Money,
+) -> Option<(EngineerOrder, usize, bool)> {
+    let nation = game.get_nation(nation_id)?;
+    if !nation.military.civilians.iter().any(engineer_available) {
+        return None;
+    }
+
+    for (index, plan) in plans.iter().enumerate() {
+        if !plan.port
+            && plan.fruit.is_empty()
+            && let Some(port) =
+                find_port_alternative(game, nation_id, plan, &game.game_data.game_config)
+            && let Some(order) = engineer_order(game, nation_id, port, BuildTask::Port, reserve)
+        {
+            return Some((order, index, true));
+        }
+        let (coord, task) = plan.next_step(&game.world.hex_map);
+        if let Some(order) = engineer_order(game, nation_id, coord, task, reserve) {
+            return Some((order, index, false));
+        }
+    }
+    None
+}
+
+fn engineer_order(
+    game: &GameState,
+    nation_id: NationId,
+    coord: HexCoord,
+    task: BuildTask,
+    reserve: Money,
+) -> Option<EngineerOrder> {
+    let nation = game.get_nation(nation_id)?;
+    let map = &game.world.hex_map;
+    let tile = map.get_tile(coord)?;
+    if game.get_province(tile.province_id?)?.owner != nation_id {
+        return None;
+    }
+    let engineers = &nation.military.civilians;
+    // A settled engineer's own position is legal and can start immediately.
+    let index = engineers
+        .iter()
+        .position(|c| engineer_available(c) && c.position == Some(coord))
+        .or_else(|| engineers.iter().position(engineer_available))?;
+    let engineer = &engineers[index];
+    if tile.assigned_civilian.is_some_and(|id| id != engineer.id)
+        || game
+            .world
+            .nations
+            .iter()
+            .flat_map(|n| &n.military.civilians)
+            .any(|c| c.id != engineer.id && c.position == Some(coord))
+    {
+        return None;
+    }
+
+    let cfg = &game.game_data.game_config;
+    let cost = match task {
+        BuildTask::Depot if !tile.infrastructure.has_depot && map.rail_link_count(coord) > 0 => {
+            Money::dollars(cfg.depot_cost)
+        }
+        BuildTask::Port if !tile.infrastructure.has_port => {
+            use crate::military::naval::{blockaded_ocean_zones, port_approaches_blockaded};
+            if port_approaches_blockaded(game, coord, &blockaded_ocean_zones(game, nation_id)) {
+                return None;
+            }
+            Money::dollars(cfg.port_cost)
+        }
+        BuildTask::Railroad { to } => {
+            let target = map.get_tile(to)?;
+            if game.get_province(target.province_id?)?.owner != nation_id
+                || engineers.iter().any(|c| {
+                    c.working
+                        && c.position == Some(to)
+                        && c.build_task == Some(BuildTask::Railroad { to: coord })
+                })
+            {
+                return None;
+            }
+            crate::map::infrastructure::rail_link_cost(tile.terrain(), target.terrain(), cfg)?
+        }
+        _ => return None,
+    };
+    nation.economy.treasury.checked_sub(cost + reserve)?;
+    Some(EngineerOrder {
+        index,
+        coord,
+        task,
+        cost,
+    })
 }
 
 /// Card #421: decide whether a port is a better build target than the
@@ -2112,6 +1841,34 @@ fn find_port_alternative(
     plan: &super::economy::DepotPlan,
     cfg: &crate::data::GameConfig,
 ) -> Option<HexCoord> {
+    // (4) Compare depot+rail cost/turns vs. port cost/turns.
+    let depot_cost = cfg.depot_cost;
+    let port_cost = cfg.port_cost;
+    // Edge model: the remaining rail cost is the sum of the still-unbuilt
+    // links' average costs; the remaining rail *turns* is the count of those
+    // links (auto-advance lays one per turn).
+    let path_cost_dollars = plan
+        .path
+        .windows(2)
+        .filter(|w| !game.world.hex_map.has_rail_link(w[0], w[1]))
+        .filter_map(|w| {
+            let ta = game.world.hex_map.get_tile(w[0])?.terrain();
+            let tb = game.world.hex_map.get_tile(w[1])?.terrain();
+            crate::map::infrastructure::rail_link_cost(ta, tb, cfg)
+        })
+        .map(|m| m.as_dollars())
+        .sum::<i64>();
+    let depot_total_cost = depot_cost + path_cost_dollars;
+
+    let unbuilt_edges = plan.unbuilt_edge_count(&game.world.hex_map);
+    let depot_turns: u32 =
+        cfg.build_turns_depot as u32 + unbuilt_edges as u32 * cfg.build_turns_railroad as u32;
+    let port_turns: u32 = cfg.build_turns_port as u32;
+
+    if port_cost >= depot_total_cost || port_turns >= depot_turns {
+        return None;
+    }
+
     let nation = game.get_nation(nation_id)?;
 
     // (1) Nation must have a sea hub already (built port or coastal capital).
@@ -2207,35 +1964,7 @@ fn find_port_alternative(
         })
     })?;
 
-    // (4) Compare depot+rail cost/turns vs. port cost/turns.
-    let depot_cost = cfg.depot_cost;
-    let port_cost = cfg.port_cost;
-    // Edge model: the remaining rail cost is the sum of the still-unbuilt
-    // links' average costs; the remaining rail *turns* is the count of those
-    // links (auto-advance lays one per turn).
-    let path_cost_dollars = plan
-        .path
-        .windows(2)
-        .filter(|w| !game.world.hex_map.has_rail_link(w[0], w[1]))
-        .filter_map(|w| {
-            let ta = game.world.hex_map.get_tile(w[0])?.terrain();
-            let tb = game.world.hex_map.get_tile(w[1])?.terrain();
-            crate::map::infrastructure::rail_link_cost(ta, tb, cfg)
-        })
-        .map(|m| m.as_dollars())
-        .sum::<i64>();
-    let depot_total_cost = depot_cost + path_cost_dollars;
-
-    let unbuilt_edges = plan.unbuilt_edge_count(&game.world.hex_map);
-    let depot_turns: u32 =
-        cfg.build_turns_depot as u32 + unbuilt_edges as u32 * cfg.build_turns_railroad as u32;
-    let port_turns: u32 = cfg.build_turns_port as u32;
-
-    if port_cost < depot_total_cost && port_turns < depot_turns {
-        Some(coastal_tile)
-    } else {
-        None
-    }
+    Some(coastal_tile)
 }
 
 fn execute_consulate(game: &mut GameState, nation_id: NationId) {
@@ -3017,7 +2746,7 @@ mod tests {
         let plan_outcome = super::super::economy::plan_next_depot(&game, ai_id);
         let plans: Vec<_> = plan_outcome.as_plan().cloned().into_iter().collect();
 
-        let scored = score_infrastructure(&game, ai_id, &weights, &plans, false);
+        let scored = score_infrastructure(&game, ai_id, &weights, &plans);
         assert!(
             scored.is_some(),
             "score_infrastructure should fire while at least one engineer is idle, got None",
@@ -3033,11 +2762,95 @@ mod tests {
         let plan_outcome = super::super::economy::plan_next_depot(&game, ai_id);
         let plans: Vec<_> = plan_outcome.as_plan().cloned().into_iter().collect();
 
-        let scored = score_infrastructure(&game, ai_id, &weights, &plans, false);
+        let scored = score_infrastructure(&game, ai_id, &weights, &plans);
         assert!(
             scored.is_none(),
             "score_infrastructure must return None when no engineer is idle, got Some",
         );
+    }
+
+    fn rail_plan(start: HexCoord, end: HexCoord) -> super::super::economy::DepotPlan {
+        super::super::economy::DepotPlan {
+            candidate: end,
+            port: false,
+            fruit: Vec::new(),
+            path: vec![start, end],
+            origin_capital: start,
+            path_cost: Money::dollars(100),
+            coverage_value: 5,
+            net_score: -1850.0,
+        }
+    }
+
+    #[test]
+    fn dispatch_uses_engineers_already_at_each_rail_frontier() {
+        let (mut game, nation) = game_with_engineers(3, 0);
+        let first = HexCoord::new(3, 3);
+        let second = HexCoord::new(5, 3);
+        let engineers = &mut game.get_nation_mut(nation).unwrap().military.civilians;
+        engineers[1].position = Some(first);
+        engineers[2].position = Some(second);
+        let mut plans = vec![
+            rail_plan(first, HexCoord::new(4, 3)),
+            rail_plan(second, HexCoord::new(6, 3)),
+        ];
+        assert!(execute_infrastructure(
+            &mut game,
+            nation,
+            &mut plans,
+            Money::ZERO
+        ));
+        assert!(execute_infrastructure(
+            &mut game,
+            nation,
+            &mut plans,
+            Money::ZERO
+        ));
+        let engineers = &game.get_nation(nation).unwrap().military.civilians;
+        assert!(!engineers[0].working);
+        assert!(engineers[1].working && engineers[2].working);
+    }
+
+    #[test]
+    fn dispatch_skips_a_foreign_occupant_and_waits_after_placement() {
+        let (mut game, nation) = game_with_engineers(1, 0);
+        let blocked = HexCoord::new(3, 3);
+        let free = HexCoord::new(5, 3);
+        let mut prospector =
+            Civilian::new(next_civilian_id(), CivilianType::Prospector, NationId(1));
+        prospector.position = Some(blocked);
+        game.get_nation_mut(NationId(1))
+            .unwrap()
+            .military
+            .civilians
+            .push(prospector);
+        let route = rail_plan(free, HexCoord::new(6, 3));
+        let mut plans = vec![rail_plan(blocked, HexCoord::new(4, 3)), route.clone()];
+        assert!(execute_infrastructure(
+            &mut game,
+            nation,
+            &mut plans,
+            Money::ZERO
+        ));
+        assert_eq!(plans.len(), 1);
+        let mut next = vec![route];
+        assert!(!execute_infrastructure(
+            &mut game,
+            nation,
+            &mut next,
+            Money::ZERO
+        ));
+        let engineer = &mut game.get_nation_mut(nation).unwrap().military.civilians[0];
+        assert_eq!(engineer.position, Some(free));
+        assert!(!engineer.working);
+        engineer.arrived_this_turn = false;
+        assert!(execute_infrastructure(
+            &mut game,
+            nation,
+            &mut next,
+            Money::ZERO
+        ));
+        assert!(game.get_nation(nation).unwrap().military.civilians[0].working);
     }
 
     /// Card #217 follow-up: when the engineer is parked at a built rail line
@@ -3187,6 +3000,7 @@ mod tests {
         // Commit to the tech-gated candidate.
         ai.diplomacy.ai_priority_state.committed_infra_target =
             Some(crate::nation::CommittedInfraTarget {
+                port: false,
                 candidate,
                 origin_capital: cap,
                 turn_committed: 1,

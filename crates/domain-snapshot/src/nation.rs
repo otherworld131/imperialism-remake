@@ -73,6 +73,7 @@ pub enum SpendingCategory {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct CommittedInfraTarget {
+    pub port: bool,
     pub candidate: crate::hex::HexCoord,
     pub origin_capital: crate::hex::HexCoord,
     pub turn_committed: u32,
@@ -303,6 +304,7 @@ impl From<SpendingCategory> for ai::SpendingCategory {
 impl From<&dn::CommittedInfraTarget> for CommittedInfraTarget {
     fn from(v: &dn::CommittedInfraTarget) -> Self {
         Self {
+            port: v.port,
             candidate: v.candidate.into(),
             origin_capital: v.origin_capital.into(),
             turn_committed: v.turn_committed,
@@ -312,6 +314,7 @@ impl From<&dn::CommittedInfraTarget> for CommittedInfraTarget {
 impl From<CommittedInfraTarget> for dn::CommittedInfraTarget {
     fn from(v: CommittedInfraTarget) -> Self {
         Self {
+            port: v.port,
             candidate: v.candidate.into(),
             origin_capital: v.origin_capital.into(),
             turn_committed: v.turn_committed,
