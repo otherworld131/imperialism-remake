@@ -136,20 +136,20 @@ fn test_100_turn_endurance() {
 #[test]
 #[ignore] // slow full-game test — run with `cargo test -- --ignored`
 fn test_full_game_to_1915() {
-    // 400 turns: from 1815 Q1 (turn 1) to 1915 Q1 (turn 401 after advancing)
-    let game = run_simulation("full_game", 400, Difficulty::Normal, 0);
+    // Resolve turn 401 (1915 Q1) before checking the end of the campaign.
+    let game = run_simulation("full_game", 401, Difficulty::Normal, 0);
 
     assert_valid_game_state(&game);
 
     // Verify game reaches 1915
     assert_eq!(game.turn.year(), 1915);
-    assert_eq!(game.turn.quarter(), 1);
-    assert_eq!(game.turn, TurnNumber::new(401));
+    assert_eq!(game.turn.quarter(), 2);
+    assert_eq!(game.turn, TurnNumber::new(402));
 
     // Verify game is over
     assert!(
         game.is_game_over(),
-        "Game should be over after 400 turns (1915 Q1)"
+        "Game should be over after resolving the 1915 Q1 election"
     );
 
     // All provinces should still have valid owners

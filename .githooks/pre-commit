@@ -1,20 +1,52 @@
 #!/usr/bin/env bash
-# Enforces the CLAUDE.md "Code quality" rules (fmt + clippy, zero warnings).
-# `cargo test` is deliberately excluded: it is slow and has a known failing test.
-# Enable with: git config core.hooksPath .githooks
 set -euo pipefail
 
-if ! git diff --cached --name-only | grep -Eq '(\.rs$|(^|/)Cargo\.(toml|lock)$)'; then
-    echo "pre-commit: no Rust/Cargo files staged, skipping fmt and clippy"
+staged_changes() {
+    local status=0
+    git diff --cached --quiet --no-ext-diff --no-renames -- "$@" || status=$?
+    case $status in
+        0) return 1 ;;
+        1) return 0 ;;
+        *) exit "$status" ;;
+    esac
+}
+
+check_rust=false
+if staged_changes ':(glob)**/*.rs' ':(glob)**/Cargo.toml' ':(glob)**/Cargo.lock'; then
+    check_rust=true
+fi
+
+check_domain=false
+if staged_changes crates/domain scripts/ai scripts/config data/definitions Cargo.toml Cargo.lock .cargo rust-toolchain.toml; then
+    check_domain=true
+fi
+
+if ! $check_rust && ! $check_domain; then
     exit 0
 fi
 
-if ! cargo fmt --all -- --check; then
-    echo "pre-commit: formatting check failed; run 'cargo fmt --all' and re-stage" >&2
-    exit 1
+slot=${IMPERIALISM_CARGO_SLOT:-}
+if [[ -n $slot ]] && [[ ${IMPERIALISM_CARGO_SLOT_HELD:-} != 1 || ! /dev/fd/9 -ef $slot ]]; then
+    exec scripts/cargo-slot.sh "$0"
 fi
 
-if ! cargo clippy --workspace --all-targets -- -D warnings; then
-    echo "pre-commit: clippy/build warnings are not allowed; fix them and re-stage" >&2
-    exit 1
+if $check_rust; then
+    if ! cargo fmt --all -- --check; then
+        echo "pre-commit: formatting check failed; run 'cargo fmt --all' and re-stage" >&2
+        exit 1
+    fi
+fi
+
+if $check_domain; then
+    if ! cargo test --locked -p domain --lib; then
+        echo 'pre-commit: domain library tests failed' >&2
+        exit 1
+    fi
+fi
+
+if $check_rust; then
+    if ! cargo clippy --workspace --all-targets --locked -- -D warnings; then
+        echo 'pre-commit: clippy/build warnings are not allowed; fix them and re-stage' >&2
+        exit 1
+    fi
 fi

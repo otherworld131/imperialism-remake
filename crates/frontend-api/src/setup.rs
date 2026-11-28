@@ -1,6 +1,6 @@
 //! Game creation, scenario listing, and pre-game configuration.
 
-use crate::ApiError;
+use crate::{ApiError, Session};
 use domain::ai::common::{AiPersonality, personality_for_nation_index};
 use domain::game_state::{
     GameState, new_game_with_data_and_config_and_capital_override,
@@ -214,6 +214,24 @@ pub fn new_observer_game(
     );
     crate::flavor::apply_flavor(&mut game, flavor_key);
     game
+}
+
+/// Create a synthetic observer opening at the start of the final Council quarter.
+/// The map and economies retain their fresh-game state for a short native smoke.
+pub fn new_final_council_smoke_observer(map_key: &str) -> Session {
+    let config = MapGenConfig::default();
+    let mut game = new_observer_game(
+        map_key,
+        2,
+        config.width,
+        config.height,
+        config.num_great_powers as u32,
+        config.num_minor_nations as u32,
+        "",
+        "",
+    );
+    game.turn = TurnNumber::from_year_quarter(1915, 1);
+    Session::from_game(game)
 }
 
 /// Create a new observer-mode scenario game.

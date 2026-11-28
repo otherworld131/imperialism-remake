@@ -115,15 +115,32 @@ impl Manifest {
     }
 
     pub fn difficulty(&self) -> String {
-        format!(
-            "{:?}",
-            frontend_api::setup::difficulty_from_u8(self.setup.difficulty)
-        )
+        format!("{:?}", self.game_difficulty())
     }
 
-    pub fn start(&self, run: &Run, ai_debug: bool) -> GameState {
+    fn game_difficulty(&self) -> domain::types::Difficulty {
+        frontend_api::setup::difficulty_from_u8(self.setup.difficulty)
+    }
+
+    pub fn validate_opening(&self, game: &GameState, run: &Run) -> Result<(), &'static str> {
+        if !game.observer_mode || game.is_game_over() {
+            return Err("batch opening must be a current observer game with turns remaining");
+        }
+        if game.world.map_key != run.seed
+            || game.difficulty != self.game_difficulty()
+            || game.world.hex_map.width() != self.setup.width
+            || game.world.hex_map.height() != self.setup.height
+        {
+            return Err(
+                "batch opening seed, difficulty and map dimensions must match the manifest",
+            );
+        }
+        Ok(())
+    }
+
+    pub fn start(&self, run: &Run) -> GameState {
         let s = &self.setup;
-        let mut game = frontend_api::setup::new_observer_game(
+        frontend_api::setup::new_observer_game(
             &run.seed,
             s.difficulty,
             s.width,
@@ -134,9 +151,7 @@ impl Manifest {
             match s.terrain {
                 Terrain::NativeDefault => "",
             },
-        );
-        game.ai_debug = ai_debug;
-        game
+        )
     }
 }
 

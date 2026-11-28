@@ -2994,11 +2994,11 @@ fn food_consumption(game: &mut GameState, report: &mut TurnReport) {
 
         // Starvation: each still-missing food unit kills one worker.
         let unsated = deficit - canned_consumed;
+        let mut actual_lost = 0;
         if unsated > 0 {
             let workers_lost = unsated
                 .min(population)
                 .min(game.game_data.game_config.starvation_cap);
-            let mut actual_lost = 0;
             for _ in 0..workers_lost {
                 if nation.economy.labor.remove_worker() {
                     actual_lost += 1;
@@ -3007,6 +3007,28 @@ fn food_consumption(game: &mut GameState, report: &mut TurnReport) {
             if actual_lost > 0 {
                 report.starvation.push((nation_id, actual_lost));
             }
+        }
+        if let Some(trace) = &mut game.transient.decision_trace {
+            trace.meals.push(super::decision_trace::MealDecision {
+                phase: "food_consumption",
+                nation_id: nation_id.0,
+                population,
+                grain_needed: grain_need,
+                fruit_needed: fruit_need,
+                meat_needed: meat_need,
+                grain_held,
+                fruit_held,
+                livestock_held,
+                fish_held,
+                canned_held,
+                grain_consumed,
+                fruit_consumed,
+                livestock_consumed,
+                fish_consumed,
+                canned_consumed,
+                unsated,
+                workers_lost: actual_lost,
+            });
         }
     }
 }

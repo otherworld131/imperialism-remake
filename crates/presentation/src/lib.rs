@@ -5,6 +5,7 @@
 //! and every read goes through a JSON view model, never domain state.
 
 pub mod app;
+mod council_smoke;
 pub mod game;
 pub mod intro;
 pub mod map;

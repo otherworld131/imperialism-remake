@@ -27,6 +27,20 @@ cargo run -- --scenario 1848
 cargo run -- "rome" 3
 ```
 
+## Native Council smoke
+
+On a machine with a graphical session, run the seeded final-election smoke:
+
+```bash
+COUNCIL_SMOKE_SEED=fun-f0cd41f12e58 COUNCIL_SMOKE_SCREENSHOT=/tmp/council.png \
+  cargo run --release --features gui --bin imperialism-gui
+```
+
+The smoke places a fresh observer map at 1915 Q1, submits End Turn, and saves
+the Council result shown in the newspaper as a PNG. The generated map and
+starting nations come from the seed. Use a [campaign replay](docs/campaign-telemetry.md)
+to verify a historical seed's developed economy, diplomacy, or vote tally.
+
 ## Quick Start (Web)
 
 ```bash
@@ -88,12 +102,13 @@ cd web && npm install && cd ..
 ## Running Tests
 
 ```bash
-cargo test --workspace    # 982 tests
-cargo clippy              # Zero warnings
-cargo fmt --check         # Enforced formatting
-./scripts/test.sh         # Full check suite
-./scripts/smoke_test.sh   # Quick smoke test
+./scripts/check.sh        # Build, workspace tests, formatting and Clippy
+./scripts/smoke_test.sh   # 20-turn headless observer game
 ```
+
+See the [development harness](docs/development-harness.md) for focused checks
+and shared Cargo capacity. See the [release-note fragments](release-notes/) for
+pending player-visible changes.
 
 ## Project Stats
 

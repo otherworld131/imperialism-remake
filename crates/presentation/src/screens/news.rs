@@ -84,6 +84,18 @@ pub struct NewsUi {
     country_ids: Vec<i64>,
 }
 
+impl NewsUi {
+    pub(crate) fn politics_only() -> Self {
+        Self {
+            category: CATEGORY_OPTIONS
+                .iter()
+                .position(|(value, _)| *value == "politics")
+                .expect("newspaper has a Politics filter"),
+            ..default()
+        }
+    }
+}
+
 #[derive(Component)]
 pub struct NewsRoot;
 

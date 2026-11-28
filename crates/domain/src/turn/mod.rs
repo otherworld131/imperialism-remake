@@ -1,4 +1,5 @@
 pub(crate) mod civilian_phase;
+pub mod decision_trace;
 pub(crate) mod diplomacy_phase;
 pub mod economy_phase;
 pub(crate) mod news_phase;

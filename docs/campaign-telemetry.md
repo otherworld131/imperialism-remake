@@ -71,6 +71,57 @@ After the final-Council boundary fix use a cap of 401, and check with
 `compare --after-fix`: it verifies turns 1–400 against the old probe and checks
 the additional resolved 1915 Q1 final vote separately.
 
+## Compare builds with recorded provenance
+
+Configure the [shared Cargo slot](development-harness.md#share-a-low-memory-cargo-slot)
+first. These commands take a committed ref and, optionally, a `git diff --binary`
+patch against that ref. Use Python 3.12 or later and give each build a new output
+directory. The helper builds from a Git archive with a private Cargo target and
+intermediate build directory per variant. It records the SHA-256 digests of the
+patch and executable, plus the resolved base SHA. An absent patch has the digest
+of an empty file.
+
+```sh
+python3 tools/campaign_build.py build --base "$base" --output "$baseline_build"
+python3 tools/campaign_build.py build --base "$base" --patch "$patch" --output "$candidate_build"
+scripts/cargo-slot.sh python3 tools/campaign_build.py compare \
+  --baseline "$baseline_build" --candidate "$candidate_build" \
+  --manifest "$manifest" --expect-different --output "$paired"
+python3 tools/campaign_metrics.py "$paired/baseline.jsonl" --compare "$paired/candidate.jsonl"
+```
+
+The compare command verifies the binaries and writes provenance before each replay.
+Use `--expect-different` when the patch should change the executable. Preserve the
+copied manifest and both provenance files with your results. For changes built
+from the same saved position, pass `--opening PATH` to compare as well. Use
+`--decisions` to request meal and infrastructure rows from both builds.
+
+## Replay a fixed opening with decision traces
+
+Export the opening after a capped one-game replay. Use `--batch-manifest` in
+place of the batch and seed options when the original setup had custom settings.
+The cap counts resolved turns, so a cap of 12 exports the state immediately
+before turn 13.
+
+```sh
+target/release/imperialism --batch 1 --batch-seed "$seed" --batch-max-turns 12 \
+  --batch-save-opening opening.save > opening-summary.json
+target/release/imperialism --batch 1 --batch-seed "$seed" --batch-max-turns 4 \
+  --batch-opening opening.save --batch-trace decisions.jsonl --batch-decisions > decision-summary.json
+```
+
+Reuse the same saved opening for each variant. The loader accepts current-format
+observer saves and checks the seed, difficulty and dimensions against the run.
+The trace start identifies the exact save bytes with `opening_blake3`. The trace
+uses absolute campaign turn numbers, and the summary's resolved count starts
+at zero for each replay. The `decisions` field appears only with
+`--batch-decisions`. Infrastructure rows show dispatch eligibility for orchard
+candidates and commitments at the start of AI spending, then actual dispatches.
+Meal rows record raw and
+canned consumption, unsated demand and worker deaths at food resolution. Join
+these rows to `economy` by turn and nation ID for actual fruit production,
+freight overflow and market imports. [Transport flow](findings.md#transport-and-warehouse-deliveries)
+
 ## Cohort analysis
 
 Run `python3 tools/campaign_metrics.py replay.jsonl --prefix random-` on the
@@ -141,3 +192,34 @@ Treat alerts as leads for investigation, not proof that the AI is stuck. A war
 can be strategically quiet, and labor, orders, or other bottlenecks can leave a
 mill idle. A spell ending on the last resolved turn is bounded by the trace,
 not evidence that the situation recovered.
+
+## Paired impact before integration
+
+Run the baseline and candidate with the same recorded manifest and retain
+their build provenance. Compare the resulting telemetry before integrating an
+AI policy change.
+
+```sh
+python3 tools/campaign_metrics.py baseline.jsonl --compare candidate.jsonl > impact.json
+jq '.cohort.totals, (.runs[] | {run, seed, ownership, market})' impact.json
+```
+
+The report pairs run IDs and map keys, independent of trace order. It requires
+matching manifest settings and turn caps, opening calendars and nation
+assignments, checkpoint digests when present, and identical resolved calendars
+and stop status. `--prefix` selects matching runs from both traces. Every
+selected run in the manifest must be present and complete.
+
+`runs[].metrics` shows baseline, candidate, and candidate-minus-baseline
+values for each seed. `cohort.paired_delta` summarizes those within-seed
+differences with medians and named extrema. `cohort.totals` gives the summed
+executed trade units and gross output by mapped production building, with
+percent changes where the baseline total is positive. Gross output covers
+Great Powers present at turn close. The economic window includes observed
+turns through 400. The final Council vote is recorded separately.
+
+Ownership rows show differences in recorded owner-to-owner province transfers
+and the resulting net changes by nation. Market rows show differences in
+executed units by commodity and directed buyer/seller pair. IDs resolve via the
+run's `nations` map. Review these alongside the cohort totals and per-seed
+outliers. The report has no numerical merge threshold.

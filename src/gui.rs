@@ -1,5 +1,5 @@
 #![deny(warnings)]
 
-fn main() {
-    presentation::run_game();
+fn main() -> std::process::ExitCode {
+    presentation::run_game()
 }

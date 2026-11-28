@@ -132,6 +132,7 @@ pub struct MarketFillRecord {
 /// In-turn state that is either not serialized or rebuilt each turn.
 #[derive(Default, Clone)]
 pub struct TransientState {
+    pub decision_trace: Option<crate::turn::decision_trace::DecisionTrace>,
     /// Frozen trade offer pool + player session decisions, handed from
     /// `begin_turn` to `finish_turn` (card #494). Consumed by the trade
     /// phase; `None` makes the trade phase build the pool itself (atomic
@@ -2754,7 +2755,7 @@ mod tests {
     #[test]
     fn high_score_recorded_on_game_end() {
         let mut gs = sample_game_state();
-        gs.turn = TurnNumber::from_year_quarter(1915, 1);
+        gs.turn = TurnNumber::from_year_quarter(1915, 2);
         assert!(gs.is_game_over());
 
         // Record a high score
@@ -2767,7 +2768,7 @@ mod tests {
 
         assert_eq!(gs.archive.high_scores.len(), 1);
         assert_eq!(gs.archive.high_scores[0].0, "France");
-        assert_eq!(gs.archive.high_scores[0].2, "1915 Q1");
+        assert_eq!(gs.archive.high_scores[0].2, "1915 Q2");
     }
 
     // ── Starting warehouse by difficulty ──────────────────────────

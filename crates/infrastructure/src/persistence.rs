@@ -248,6 +248,18 @@ pub fn save_game_binary(game: &GameState, path: &Path) -> Result<(), Persistence
     save_game_binary_compressed(game, path, SaveCompression::None)
 }
 
+/// Write a binary save to a new file, preserving any existing replay input.
+pub fn create_game_checkpoint(game: &GameState, path: &Path) -> Result<(), PersistenceError> {
+    let bytes = save_to_binary_bytes(&build_save_file(game))?;
+    let mut file = std::fs::File::create_new(path)?;
+    if let Err(error) = file.write_all(&bytes) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 /// Save a game state to a binary MessagePack file with optional compression.
 pub fn save_game_binary_compressed(
     game: &GameState,
@@ -275,8 +287,15 @@ pub fn load_game_with_data(
     path: &Path,
     game_data: GameData,
 ) -> Result<GameState, PersistenceError> {
-    let bytes = std::fs::read(path)?;
-    let save = read_save_file_from_bytes(&bytes)?;
+    decode_game_with_data(&std::fs::read(path)?, game_data)
+}
+
+/// Decode the exact bytes of a save, for callers that also record its content identity.
+pub fn decode_game_with_data(
+    bytes: &[u8],
+    game_data: GameData,
+) -> Result<GameState, PersistenceError> {
+    let save = read_save_file_from_bytes(bytes)?;
     validate_save_version(&save)?;
     let mut game: GameState = save.game.into();
     game.game_data = game_data;

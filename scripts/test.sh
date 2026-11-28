@@ -1,12 +1,13 @@
-#!/bin/bash
-set -e
+#!/usr/bin/env bash
+set -euo pipefail
+
 echo "=== Running all tests ==="
-cargo test --workspace
+cargo test --workspace --locked
 echo ""
 echo "=== Checking formatting ==="
-cargo fmt --check
+cargo fmt --all -- --check
 echo ""
 echo "=== Running clippy ==="
-cargo clippy --workspace
+cargo clippy --workspace --all-targets --locked -- -D warnings
 echo ""
 echo "=== All checks passed ==="

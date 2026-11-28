@@ -52,6 +52,7 @@ wayland = ["presentation?/wayland"]
 
 [dependencies]
 application = { path = "crates/application" }
+blake3 = "1"
 frontend-api = { path = "crates/frontend-api" }
 clap = { version = "4", features = ["derive"] }
 domain = { path = "crates/domain" }

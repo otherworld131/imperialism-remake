@@ -2,19 +2,16 @@
 
 ## Build & Test
 
-```bash
-cargo build          # compile all crates
-cargo test --workspace  # run all tests (600+)
-cargo clippy         # lint check (zero warnings required)
-cargo fmt --check    # formatting check
-```
+Run `./scripts/check.sh` from the repository root. See the
+[development harness](docs/development-harness.md) for focused domain tests,
+hook and shared-slot setup, and release-note fragments.
 
 ## Architecture
 
 See [CLAUDE.md](./CLAUDE.md) for full architecture documentation.
 
 Key rules:
-- Domain crate has minimal dependencies (only serde + std)
+- The domain dependency allowlist is in the [Rust and Lua ADR](docs/adr/0006-rust-lua-boundary.md#dependency-policy).
 - Application crate depends only on domain
 - Infrastructure and presentation never leak into domain
 - All game logic in domain crate, UI/IO in presentation/infrastructure

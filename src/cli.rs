@@ -30,6 +30,18 @@ pub(crate) struct CliArgs {
     #[arg(long, requires = "batch_mode", value_name = "PATH")]
     pub batch_trace: Option<PathBuf>,
 
+    /// Add phase-tagged meal and infrastructure decisions to the batch trace.
+    #[arg(long, requires = "batch_trace")]
+    pub batch_decisions: bool,
+
+    /// Resume a single batch run from a current observer save with the same seed.
+    #[arg(long, requires = "batch_mode", value_name = "PATH")]
+    pub batch_opening: Option<PathBuf>,
+
+    /// Write the next opening of a single capped batch run to a new save file.
+    #[arg(long, requires = "batch_mode", value_name = "PATH")]
+    pub batch_save_opening: Option<PathBuf>,
+
     /// Load a scenario by ID
     #[arg(long)]
     pub scenario: Option<String>,

@@ -2,7 +2,9 @@
 
 use bevy::prelude::*;
 use frontend_api::Session;
+use std::process::{ExitCode, Termination};
 
+use crate::council_smoke::{self, CouncilSmoke};
 use crate::game::commands::{self, GameCommand};
 use crate::game::refresh;
 use crate::game::resources::{
@@ -1686,7 +1688,14 @@ fn perf_driver(
 /// drivers rely on booting straight into a game). `MAP_W`/`MAP_H` override
 /// the 80×50 default for those shortcut games; `PERF_STATS=1` adds the FPS
 /// diagnostic and the [`perf_driver`] measurement run.
-pub fn run_game() {
+pub fn run_game() -> ExitCode {
+    let council_smoke = match CouncilSmoke::from_env() {
+        Ok(smoke) => smoke,
+        Err(err) => {
+            eprintln!("{err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let human = std::env::var("HUMAN_GAME").as_deref() == Ok("1");
     let observer_shortcut = std::env::var("OBSERVER_GAME").as_deref() == Ok("1");
     let m10 = std::env::var("M10_DEBUG").is_ok();
@@ -1698,7 +1707,14 @@ pub fn run_game() {
     let intro_debug = std::env::var("INTRO_DEBUG").as_deref() == Ok("1");
     let skip_setup = human || observer_shortcut || (screenshot && !m10 && !intro_debug);
 
-    let (initial_state, session) = if skip_setup {
+    let (initial_state, session) = if let Some(smoke) = &council_smoke {
+        (
+            AppState::InGame,
+            Some(frontend_api::setup::new_final_council_smoke_observer(
+                &smoke.seed,
+            )),
+        )
+    } else if skip_setup {
         let env_dim = |key: &str, default: i32| -> i32 {
             std::env::var(key)
                 .ok()
@@ -1756,6 +1772,11 @@ pub fn run_game() {
             }),
     )
     .add_plugins(WidgetsPlugin);
+    if let Some(smoke) = council_smoke {
+        app.insert_resource(smoke)
+            .insert_resource(news::NewsUi::politics_only())
+            .add_systems(Update, council_smoke::drive.before(commands::apply_command));
+    }
     if perf_stats {
         app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
             .add_systems(Update, perf_driver.run_if(in_state(AppState::InGame)));
@@ -1902,7 +1923,7 @@ pub fn run_game() {
                 markers::animate_map_markers,
                 markers::scale_map_labels,
                 layers::animate_fresh_rail,
-                debug_screenshot,
+                debug_screenshot.run_if(not(resource_exists::<CouncilSmoke>)),
                 turn_runner::poll_begin_task.run_if(in_state(TurnPhase::Processing)),
                 turn_runner::poll_turn_task.run_if(in_state(TurnPhase::Processing)),
                 turn_runner::poll_skip_task.run_if(in_state(TurnPhase::Processing)),
@@ -2205,6 +2226,6 @@ pub fn run_game() {
         .add_systems(
             Update,
             map_hud::sync_restart_enabled.run_if(in_state(AppState::InGame)),
-        )
-        .run();
+        );
+    app.run().report()
 }

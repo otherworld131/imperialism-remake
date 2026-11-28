@@ -77,6 +77,7 @@ pub struct SummaryContinueBtn;
 pub fn sessions_suppressed() -> bool {
     [
         "SESSION_AUTO_SKIP",
+        crate::council_smoke::SEED_ENV,
         "PERF_STATS",
         "M6_DEBUG",
         "M7_DEBUG",

@@ -272,7 +272,8 @@ Sections: `summary`, `trade`, `warehouse`, `materials`, `paper`,
 - After implementing a plan, run a short smoke (`--batch 1 --batch-max-turns 20`) to confirm the full game loop still works; reserve `--batch 3` (no turn cap) for changes whose effects only show up late-game
 - `cargo clippy` — zero lints allowed
 - `cargo fmt --check` — enforced formatting
-- Both are enforced at commit time by `.githooks/pre-commit` (`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`, skipped when no `*.rs`/`Cargo.*` is staged; `cargo test` is not run). Enable once per clone with `git config core.hooksPath .githooks`.
+- **Verification.** Read the [development harness](docs/development-harness.md) for test-first domain fixtures, snapshot and architecture checks, the local domain gate, shared Cargo slot, code and library lookup, and release-note fragments.
+- **Replay.** Read the [campaign verification guide](docs/campaign-telemetry.md) before comparing AI policy variants or replaying a fixed opening.
 - Domain crate depends only on `std` + `mlua` (Lua VM) — plus the narrow exceptions `serde`, `ron`, and `serde_json` documented in [ADR-0006](docs/adr/0006-rust-lua-boundary.md#dependency-policy). The `tests/architecture.rs::domain_has_only_serde_dependency` fixture enforces the allowlist; if you need to add a dep, update the ADR and the test together.
 - Application crate depends only on domain
 - Frontend and infrastructure never leak into domain
@@ -282,15 +283,10 @@ Sections: `summary`, `trade`, `warehouse`, `materials`, `paper`,
 - **No backward compatibility**: Old saves are not supported. Do not write migration code, save-version fallback paths, or compatibility shims. If you encounter existing backward-compat code, remove it.
 - **(Web UI only — currently paused)** Resource/material/goods names in the web UI must include the emoji from `web/src/resourceEmoji.ts` via `resourceLabel(name)` / `resourceEmoji(name)`. The native Bevy GUI never uses emoji — commodity icons come from `crates/presentation/assets/icons/` via `IconAssets`.
 
-## Known Bugs
+## Findings and known issues
 
-- **Non-determinism in turn processing**: Two games with the same map key produce different
-  treasury values after ~20 turns (e.g., "Devron" gets $357,500 in one run vs $482,500 in another).
-  Likely caused by HashMap iteration order in the turn processor or AI decision logic.
-  The `test_determinism` test in `tests/simulation.rs` now checks dynamic state (treasury,
-  army size, province ownership) and will fail until this is fixed. Root cause is in
-  `crates/domain/src/turn/processor.rs` — look for HashMap iteration that feeds into
-  order-dependent logic (resource distribution, AI decisions, combat resolution).
+Consult [findings](docs/findings.md) for known issues, architecture decisions,
+and the transport flow from province connectivity to warehouse delivery.
 
 ## Plan Index
 

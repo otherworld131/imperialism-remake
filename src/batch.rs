@@ -6,6 +6,7 @@ mod trace;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{self, Write};
 
+use ::infrastructure::{data_loader, persistence};
 use domain::economy::buildings::{Building, BuildingType};
 use domain::game_state::GameState;
 use domain::hex::HexCoord;
@@ -433,6 +434,25 @@ fn compute_aggregate(games: &[GameReport]) -> AggregateReport {
 
 pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>> {
     let manifest = Manifest::from_args(args)?;
+    if (args.batch_opening.is_some() || args.batch_save_opening.is_some())
+        && manifest.runs.len() != 1
+    {
+        return Err("batch openings require exactly one run".into());
+    }
+    if args.batch_save_opening.is_some() && manifest.max_turns.is_none() {
+        return Err("saving an opening requires a batch turn cap".into());
+    }
+    let (mut opening, opening_blake3) = if let Some(path) = &args.batch_opening {
+        let bytes =
+            std::fs::read(path).map_err(|error| format!("opening {}: {error}", path.display()))?;
+        let data = data_loader::load_embedded_game_data();
+        let game = persistence::decode_game_with_data(&bytes, data)
+            .map_err(|error| format!("opening {}: {error}", path.display()))?;
+        manifest.validate_opening(&game, &manifest.runs[0])?;
+        (Some(game), Some(blake3::hash(&bytes).to_hex().to_string()))
+    } else {
+        (None, None)
+    };
     let mut trace = args.batch_trace.as_deref().map(Trace::create).transpose()?;
     let verbose_cashflow = args.batch_verbose_cashflow;
     let n = manifest.runs.len();
@@ -440,7 +460,8 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
     let mut games_data: Vec<GameReport> = Vec::with_capacity(n);
 
     for (game_idx, run) in manifest.runs.iter().enumerate() {
-        let mut game = manifest.start(run, args.ai_debug);
+        let mut game = opening.take().unwrap_or_else(|| manifest.start(run));
+        game.ai_debug = args.ai_debug;
         if let Some(trace) = &mut trace {
             let powers: Vec<_> = game
                 .great_powers()
@@ -453,14 +474,14 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
                 .iter()
                 .map(|n| (n.id.0, &n.name))
                 .collect();
-            trace.write(
-                "start",
-                run,
-                json!({
-                    "manifest": manifest, "powers": powers, "nations": nations,
-                    "start_turn": Calendar::from(game.turn),
-                }),
-            )?;
+            let mut start = json!({
+                "manifest": manifest, "powers": powers, "nations": nations,
+                "start_turn": Calendar::from(game.turn),
+            });
+            if let Some(digest) = &opening_blake3 {
+                start["opening_blake3"] = json!(digest);
+            }
+            trace.write("start", run, start)?;
         }
 
         // Record personality assignments
@@ -518,6 +539,9 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
                     diplomacy_telemetry::Opening::capture(&game),
                 )
             });
+            if args.batch_decisions {
+                game.transient.decision_trace = Some(Default::default());
+            }
             let report = process_turn(&mut game);
             resolved_turns += 1;
             last_resolved = Some(report.turn.into());
@@ -573,12 +597,16 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
             if let (Some(trace), Some(owners), Some((economy, diplomacy))) =
                 (&mut trace, owners, telemetry)
             {
-                trace.write("turn", run, json!({
+                let mut turn = json!({
                     "comparison": trace::comparison(&game, &report, owners, &current_wars, &new_wars),
                     "naval_battles": trace::naval(&report),
                     "economy": economy.finish(&game, &report),
                     "diplomacy": diplomacy.finish(&game, &report),
-                }))?;
+                });
+                if let Some(decisions) = game.transient.decision_trace.take() {
+                    turn["decisions"] = serde_json::to_value(decisions)?;
+                }
+                trace.write("turn", run, turn)?;
             }
             for pair in &new_wars {
                 if !current_wars.contains(pair) {
@@ -591,6 +619,14 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
                 }
             }
         };
+
+        if let Some(path) = &args.batch_save_opening {
+            if game.is_game_over() {
+                return Err("cannot save an opening after the campaign ends".into());
+            }
+            persistence::create_game_checkpoint(&game, path)
+                .map_err(|error| format!("opening {}: {error}", path.display()))?;
+        }
 
         // Final snapshot
         let final_year = game.turn.year();

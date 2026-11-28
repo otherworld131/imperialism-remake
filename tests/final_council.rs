@@ -1,5 +1,5 @@
 use domain::types::TurnNumber;
-use frontend_api::{Session, turn, turn_session};
+use frontend_api::{turn, turn_session};
 use serde_json::Value;
 
 fn observer_at(year: u32, quarter: u32) -> domain::game_state::GameState {
@@ -51,7 +51,12 @@ fn headless_cap_does_not_resolve_or_win_the_final_election() {
 
 #[test]
 fn native_gui_session_resolves_final_vote_then_rejects_a_new_turn() {
-    let mut session = Session::from_game(observer_at(1915, 1));
+    let seed = "council-smoke-test";
+    let mut session = frontend_api::setup::new_final_council_smoke_observer(seed);
+    assert!(session.observer_mode());
+    assert_eq!(session.map_key(), seed);
+    assert_eq!(session.game().turn, TurnNumber::from_year_quarter(1915, 1));
+
     turn_session::begin_turn(&mut session).unwrap();
     let final_report = turn_session::finish_turn(&mut session).unwrap();
     assert_eq!(final_report["report"]["year"], 1915);

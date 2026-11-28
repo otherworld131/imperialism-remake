@@ -14,6 +14,7 @@ use crate::economy::civilians::{BuildTask, Civilian, CivilianType};
 use crate::game_state::GameState;
 use crate::hex::HexCoord;
 use crate::military::units::{ArmyUnit, ArmyUnitType};
+use crate::turn::decision_trace::InfrastructureDecision;
 use crate::types::*;
 
 use super::common::{AiPersonality, PersonalityConfig, get_personality, lua_or};
@@ -91,6 +92,7 @@ pub(crate) fn ai_scored_spending(
     // and (optionally) picked a new target.
     let mut depot_plans: Vec<super::economy::DepotPlan> =
         refresh_infra_commitments(game, nation_id, weights.reserve);
+    record_infrastructure_plans(game, nation_id, &depot_plans, weights.reserve, "commitment");
     // Priority mode: peacetime nations always develop economy first (diplomacy
     // close second); military only takes priority if at war or falling behind
     // on army size relative to other GPs.
@@ -374,6 +376,9 @@ fn refresh_infra_commitments(
     let mut planned_centers = HashSet::new();
     let mut queued_fruit = HashSet::new();
     let mut fruit_routes = super::fruit_routes::plan(game, nation_id, reserve);
+    if let Some(routes) = &fruit_routes {
+        record_infrastructure_plans(game, nation_id, &routes.plans, reserve, "orchard_candidate");
+    }
     let mut unmet = fruit_routes.as_ref().map_or(0, |routes| routes.unmet);
     let mut deferred = Vec::new();
 
@@ -1654,6 +1659,32 @@ struct EngineerOrder {
     cost: Money,
 }
 
+fn record_infrastructure_plans(
+    game: &mut GameState,
+    nation_id: NationId,
+    plans: &[super::economy::DepotPlan],
+    reserve: Money,
+    stage: &'static str,
+) {
+    let Some(mut trace) = game.transient.decision_trace.take() else {
+        return;
+    };
+    trace.infrastructure.extend(plans.iter().map(|plan| {
+        let dispatchable =
+            next_infrastructure_order(game, nation_id, std::slice::from_ref(plan), reserve)
+                .is_some();
+        InfrastructureDecision::AiInfrastructurePlan {
+            stage,
+            nation_id: nation_id.0,
+            candidate: (plan.candidate.q, plan.candidate.r),
+            port: plan.port,
+            expected_fruit: plan.fruit.iter().map(|(_, units)| units).sum(),
+            dispatchable,
+        }
+    }));
+    game.transient.decision_trace = Some(trace);
+}
+
 fn execute_infrastructure(
     game: &mut GameState,
     nation_id: NationId,
@@ -1692,6 +1723,22 @@ fn execute_infrastructure(
             cost.as_dollars(),
             previous != Some(coord),
         );
+    }
+    if let Some(trace) = &mut game.transient.decision_trace {
+        trace
+            .infrastructure
+            .push(InfrastructureDecision::AiInfrastructureDispatch {
+                nation_id: nation_id.0,
+                candidate: (completed_order.candidate.q, completed_order.candidate.r),
+                engineer_id: id.0,
+                position: (coord.q, coord.r),
+                task: task.to_string(),
+                rail_to: match task {
+                    BuildTask::Railroad { to } => Some((to.q, to.r)),
+                    _ => None,
+                },
+                moved: previous != Some(coord),
+            });
     }
     if let Some(previous) = previous
         && let Some(tile) = game.world.hex_map.get_tile_mut(previous)

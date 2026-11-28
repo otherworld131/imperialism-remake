@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute campaign-level measurements and cohort medians with named extrema."""
+"""Summarize campaign traces or compare paired runs from a recorded manifest."""
 
 import argparse
 from collections import Counter
@@ -9,6 +9,10 @@ from statistics import median
 
 from campaign_replay import records
 from campaign_stagnation import stagnation_alerts
+
+
+def economic_window(turns):
+    return [turn for turn in turns if turn["comparison"]["turn"] <= 400]
 
 
 def top_two_margin(vote):
@@ -90,7 +94,7 @@ def economy_metrics(turns, gp_ids):
 
 
 def campaign(start, turns):
-    obs = [t for t in turns if t["comparison"]["turn"] <= 400]
+    obs = economic_window(turns)
     comparison = [t["comparison"] for t in obs]
     finals = [t["comparison"]["council"] for t in turns
               if t["comparison"]["council"] and t["comparison"]["council"]["is_final"]]
@@ -151,7 +155,7 @@ def summarize(runs):
     return summary
 
 
-def read_campaigns(path, stagnation_quarters=None, min_naval_battles=None):
+def trace_campaigns(path):
     head = None
     turns = []
     for record in records(path):
@@ -167,19 +171,11 @@ def read_campaigns(path, stagnation_quarters=None, min_naval_battles=None):
             turns.append(record["data"])
         elif kind == "end":
             end = record["data"]["end"]
-            if [t["comparison"]["turn"] for t in turns] != list(range(1, end["resolved_turns"] + 1)):
+            start = head["data"]
+            first = start["start_turn"]["turn"]
+            if [t["comparison"]["turn"] for t in turns] != list(range(first, first + end["resolved_turns"])):
                 raise ValueError(f"incomplete turn sequence: {ident}")
-            run = dict(run=ident[0], seed=ident[1], metrics=campaign(head["data"], turns))
-            if stagnation_quarters is not None:
-                gp_ids = {nation[0] for nation in head["data"]["powers"]}
-                run["stagnation_alerts"] = stagnation_alerts(turns, gp_ids, stagnation_quarters)
-            if min_naval_battles is not None:
-                battles = sum(turn["comparison"]["sea"] for turn in turns)
-                status = "incomplete_campaign"
-                if end["game_over"]:
-                    status = "below_minimum" if battles < min_naval_battles else "meets_minimum"
-                run["naval_activity"] = dict(battles=battles, status=status)
-            yield run
+            yield ident, start, turns, end
             head, turns = None, []
         else:
             raise ValueError(f"unexpected record kind: {kind}")
@@ -187,9 +183,140 @@ def read_campaigns(path, stagnation_quarters=None, min_naval_battles=None):
         raise ValueError(f"missing end record for {head['run_id']}")
 
 
+def read_campaigns(path, stagnation_quarters=None, min_naval_battles=None):
+    for (run_id, seed), start, turns, end in trace_campaigns(path):
+        run = dict(run=run_id, seed=seed, metrics=campaign(start, turns))
+        if stagnation_quarters is not None:
+            gp_ids = {nation[0] for nation in start["powers"]}
+            run["stagnation_alerts"] = stagnation_alerts(turns, gp_ids, stagnation_quarters)
+        if min_naval_battles is not None:
+            battles = sum(turn["comparison"]["sea"] for turn in turns)
+            status = "incomplete_campaign"
+            if end["game_over"]:
+                status = "below_minimum" if battles < min_naval_battles else "meets_minimum"
+            run["naval_activity"] = dict(battles=battles, status=status)
+        yield run
+
+
+def ownership_and_market(turns):
+    transfers, net, commodities, partners = Counter(), Counter(), Counter(), Counter()
+    for turn in economic_window(turns):
+        for previous, current in turn["comparison"]["changes"]:
+            transfers[previous, current] += 1
+            net[previous,] -= 1
+            net[current,] += 1
+        for market in turn["economy"]["market"]:
+            for fill in market["executions"]:
+                commodities[market["commodity"],] += fill["quantity"]
+                partners[fill["buyer_id"], fill["seller_id"]] += fill["quantity"]
+    return dict(transfers=transfers, net_by_nation=net,
+                by_commodity=commodities, by_trade_pair=partners)
+
+
+def impact_runs(path, prefix):
+    recorded_manifest = None
+    expected = {}
+    runs = {}
+    seen = set()
+    for (run_id, seed), start, turns, end in trace_campaigns(path):
+        manifest = start["manifest"]
+        manifest = dict(manifest, runs=sorted(manifest["runs"], key=lambda run: run["id"]))
+        if recorded_manifest is None:
+            recorded_manifest = manifest
+            expected = {run["id"]: run["seed"] for run in manifest["runs"]}
+            if len(expected) != len(manifest["runs"]):
+                raise ValueError(f"{path}: duplicate run ID in manifest")
+        if manifest != recorded_manifest:
+            raise ValueError(f"{path}: recorded manifest changes at {run_id}")
+        if run_id not in expected or expected[run_id] != seed:
+            raise ValueError(f"{path}: {run_id} / {seed} is not in the recorded manifest")
+        if run_id in seen:
+            raise ValueError(f"{path}: duplicate run {run_id}")
+        seen.add(run_id)
+        if run_id.startswith(prefix):
+            timeline = [tuple(t["comparison"][key] for key in ("turn", "year", "q")) for t in turns]
+            runs[run_id] = dict(seed=seed, start=start, end=end, timeline=timeline,
+                                metrics=campaign(start, turns), shifts=ownership_and_market(turns))
+    missing = sorted(run_id for run_id in expected.keys() - runs.keys() if run_id.startswith(prefix))
+    if missing:
+        raise ValueError(f"{path}: missing manifest runs {', '.join(missing)}")
+    if not runs:
+        raise ValueError(f"{path}: no matching complete runs")
+    return recorded_manifest, runs
+
+
+def measurement(before, after):
+    delta = after - before if before is not None and after is not None else None
+    return dict(baseline=before, candidate=after, delta=delta)
+
+
+def shift_rows(before, after, *labels):
+    return [dict(zip(labels, key, strict=True), **measurement(before[key], after[key]))
+            for key in sorted(before.keys() | after.keys()) if before[key] != after[key]]
+
+
+def compare_campaigns(baseline_path, candidate_path, prefix=""):
+    manifest, baseline = impact_runs(baseline_path, prefix)
+    candidate_manifest, candidate = impact_runs(candidate_path, prefix)
+    if manifest != candidate_manifest:
+        raise ValueError("recorded manifests differ in setup, turn cap or run IDs and seeds")
+
+    buildings = sorted({name for run in (*baseline.values(), *candidate.values())
+                        for name in run["metrics"]["output_by_building"]})
+    runs = []
+    for run_id, before in baseline.items():
+        after = candidate[run_id]
+        opening_fields = ("start_turn", "opening_blake3", "powers", "nations")
+        if any(before["start"].get(key) != after["start"].get(key) for key in opening_fields):
+            raise ValueError(f"{run_id}: campaign openings differ")
+        if before["timeline"] != after["timeline"] or before["end"] != after["end"]:
+            raise ValueError(f"{run_id}: observation windows differ")
+
+        baseline_metrics, candidate_metrics = before["metrics"], after["metrics"]
+        metrics = {key: measurement(baseline_metrics.get(key), candidate_metrics.get(key))
+                   for key in baseline_metrics.keys() | candidate_metrics.keys()
+                   if isinstance(baseline_metrics.get(key), (int, float))
+                   or isinstance(candidate_metrics.get(key), (int, float))}
+        for key in ("capacity_by_building", "output_by_building"):
+            for name in buildings:
+                metrics[f"{key}.{name}"] = measurement(baseline_metrics[key].get(name, 0),
+                                                       candidate_metrics[key].get(name, 0))
+
+        start = before["start"]
+        old, new = before["shifts"], after["shifts"]
+        runs.append(dict(
+            run=run_id, seed=before["seed"], nations=dict(start["nations"]), metrics=metrics,
+            start_turn=start["start_turn"], end=before["end"],
+            final_vote=dict(baseline=baseline_metrics["final_vote"], candidate=candidate_metrics["final_vote"]),
+            ownership=dict(
+                net_by_nation=shift_rows(old["net_by_nation"], new["net_by_nation"], "nation_id"),
+                transfers=shift_rows(old["transfers"], new["transfers"], "previous_owner_id", "new_owner_id"),
+            ),
+            market=dict(
+                by_commodity=shift_rows(old["by_commodity"], new["by_commodity"], "commodity"),
+                by_trade_pair=shift_rows(old["by_trade_pair"], new["by_trade_pair"], "buyer_id", "seller_id"),
+            ),
+        ))
+
+    runs.sort(key=lambda run: run["run"])
+    cohort = {}
+    for label, column in (("baseline", "baseline"), ("candidate", "candidate"), ("paired_delta", "delta")):
+        cohort[label] = summarize([dict(run, metrics={key: row[column] for key, row in run["metrics"].items()})
+                                   for run in runs])
+    totals = {}
+    for key in ("traded_units", *(f"output_by_building.{name}" for name in buildings)):
+        before = sum(run["metrics"][key]["baseline"] for run in runs)
+        after = sum(run["metrics"][key]["candidate"] for run in runs)
+        totals[key] = dict(measurement(before, after), change_pct=100 * (after - before) / before if before else None)
+    cohort["totals"] = totals
+    return dict(manifest=manifest, runs=runs, cohort=cohort)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path)
+    parser.add_argument("--compare", type=Path, metavar="CANDIDATE_TRACE",
+                        help="report candidate-minus-baseline changes for paired manifest runs")
     parser.add_argument("--prefix", default="", help="include only run IDs with this prefix")
     parser.add_argument("--stagnation-quarters", type=int, metavar="N",
                         help="report observed stagnation spells lasting at least N quarters")
@@ -200,6 +327,15 @@ def main():
         parser.error("--stagnation-quarters must be positive")
     if args.min_naval_battles is not None and args.min_naval_battles < 1:
         parser.error("--min-naval-battles must be positive")
+    if args.compare is not None:
+        if args.stagnation_quarters is not None or args.min_naval_battles is not None:
+            parser.error("--compare cannot be combined with single-trace alerts")
+        try:
+            report = compare_campaigns(args.trace, args.compare, args.prefix)
+        except (OSError, ValueError, KeyError) as error:
+            parser.error(str(error))
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return
     runs = [run for run in read_campaigns(args.trace, args.stagnation_quarters, args.min_naval_battles)
             if run["run"].startswith(args.prefix)]
     if not runs:
