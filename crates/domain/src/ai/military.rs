@@ -1035,18 +1035,19 @@ pub(crate) fn ai_declare_wars(
 /// - If at war and has >= 4 army units, queue an attack on the enemy's weakest province
 /// - Upgrade units when tech allows (call unit_type.upgrade_to(), check if prereq tech is researched)
 ///
+/// Returns the selected attack’s naval cohort for same-turn movement planning.
 /// War declaration is handled separately by `ai_declare_wars`.
 pub(crate) fn ai_military_strategy(
     game: &mut GameState,
     nation_id: NationId,
     _actions: &mut Vec<super::AiAction>,
-) {
+) -> Vec<crate::map::UnitId> {
     // Phase 1: Upgrade units if possible
     ai_upgrade_units(game, nation_id);
 
     let nation = match game.get_nation(nation_id) {
         Some(n) => n,
-        None => return,
+        None => return Vec::new(),
     };
 
     // Count only FP-contributing field army (filters out Generals/FP-0 support
@@ -1104,7 +1105,7 @@ pub(crate) fn ai_military_strategy(
     // Attack only when we actually have a meaningful combat force.
     if !enemies.is_empty() && combat_unit_count >= 4 {
         // Score each enemy province — lower score = better target
-        let mut candidates: Vec<(ProvinceId, i32)> = Vec::new();
+        let mut candidates = Vec::new();
         let attacker_province_ids: Vec<ProvinceId> = game
             .get_nation(nation_id)
             .map(|n| n.province_ids.clone())
@@ -1177,11 +1178,12 @@ pub(crate) fn ai_military_strategy(
                         })
                         .map(|ours| ours.id)
                         .collect();
-                    let has_landing = game
+                    let landing = game
                         .transient
                         .pending_landings
                         .iter()
-                        .any(|(nid, pid, _)| *nid == nation_id && *pid == prov.id);
+                        .find(|(nid, pid, _)| *nid == nation_id && *pid == prov.id);
+                    let has_landing = landing.is_some();
                     if adjacent_owned_pids.is_empty() && !has_landing {
                         continue;
                     }
@@ -1230,6 +1232,7 @@ pub(crate) fn ai_military_strategy(
                         })
                         .unwrap_or((Vec::new(), Vec::new()));
 
+                    let land_unit_count = land_units.len();
                     if has_landing {
                         let coastal_attacker_pids: std::collections::HashSet<ProvinceId> =
                             attacker_province_ids
@@ -1418,15 +1421,24 @@ pub(crate) fn ai_military_strategy(
                         }
                     }
 
-                    candidates.push((prov.id, score));
+                    let landing_cohort = if landing.is_some_and(|(_, _, since)| *since < game.turn)
+                    {
+                        our_units[land_unit_count..]
+                            .iter()
+                            .map(|unit| unit.id)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    candidates.push((prov.id, score, landing_cohort));
                 }
             }
         }
 
         // Sort by score ascending (best target first)
-        candidates.sort_by_key(|&(_, score)| score);
+        candidates.sort_by_key(|(_, score, _)| *score);
 
-        if let Some(&(target_prov, _)) = candidates.first() {
+        if let Some((target_prov, _, landing_cohort)) = candidates.into_iter().next() {
             // Only queue if not already pending
             let already_pending = game
                 .transient
@@ -1438,8 +1450,10 @@ pub(crate) fn ai_military_strategy(
                     .pending_attacks
                     .push((nation_id, target_prov));
             }
+            return landing_cohort;
         }
     }
+    Vec::new()
 }
 
 /// Upgrade units when tech prerequisites have been researched.

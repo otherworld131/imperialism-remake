@@ -1,5 +1,6 @@
 #![allow(unused_labels)]
 use crate::game_state::GameState;
+use crate::map::UnitId;
 use crate::types::*;
 
 use super::common::{AiPersonality, PersonalityConfig, get_personality};
@@ -22,6 +23,15 @@ pub fn ai_tactical_decisions(
     game: &mut GameState,
     nation_id: NationId,
     actions: &mut Vec<super::AiAction>,
+) {
+    ai_tactical_decisions_with_landing(game, nation_id, actions, &[]);
+}
+
+pub(super) fn ai_tactical_decisions_with_landing(
+    game: &mut GameState,
+    nation_id: NationId,
+    actions: &mut Vec<super::AiAction>,
+    landing_cohort: &[UnitId],
 ) {
     let personality = get_personality(game, nation_id);
 
@@ -49,7 +59,7 @@ pub fn ai_tactical_decisions(
     // - Otherwise push surplus units from the capital / deep interior out
     //   to undefended border provinces (and forward staging near pending
     //   attack targets).
-    ai_distribute_field_army(game, nation_id, personality);
+    ai_distribute_field_army(game, nation_id, personality, landing_cohort);
 
     // Phase 3: Propose peace after prolonged losing war
     ai_propose_peace(game, nation_id, personality, actions);
@@ -178,7 +188,12 @@ pub(crate) fn capital_threat_level(game: &GameState, nation_id: NationId) -> Cap
 ///        looks for a friendly intermediate adjacent to BOTH and routes
 ///        the unit there for a free march; next turn's distribution picks
 ///        it up at the intermediate for the second free leg.
-fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personality: AiPersonality) {
+fn ai_distribute_field_army(
+    game: &mut GameState,
+    nation_id: NationId,
+    personality: AiPersonality,
+    landing_cohort: &[UnitId],
+) {
     // ── Load Lua tunables (feature-gated) ───────────────────────────
     let lua_cfg = super::lua_bridge::get_personality_config(game, personality);
     let reserve_normal: usize = lua_cfg
@@ -285,6 +300,14 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
         CapitalThreat::Nearby | CapitalThreat::Imminent => reserve_threatened,
     };
 
+    // Combat excludes units that move. Keep the selected landing cohort
+    // available while assigning both defensive and surplus movements.
+    let mut unavailable: std::collections::HashSet<UnitId> = landing_cohort
+        .iter()
+        .copied()
+        .chain(game.transient.pending_moves.iter().map(|(_, uid, _)| *uid))
+        .collect();
+
     // ── Phase A: concentrate toward capital when threatened ─────────
     if matches!(threat, CapitalThreat::Nearby | CapitalThreat::Imminent) {
         let capital_have = *unit_counts.get(&capital_pid).unwrap_or(&0);
@@ -296,16 +319,6 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
                 .iter()
                 .chain(border_provinces.iter())
                 .copied()
-                .collect();
-
-            // Precompute the set of already-pending unit ids ONCE and update
-            // it incrementally as we push moves. Rebuilding per iteration
-            // made the whole distribution O(N²) in the number of moves.
-            let mut already_pending: std::collections::HashSet<crate::map::UnitId> = game
-                .transient
-                .pending_moves
-                .iter()
-                .map(|(_, uid, _)| *uid)
                 .collect();
 
             let mut pulled = 0;
@@ -325,7 +338,7 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
                     .filter(|u| {
                         u.unit_type.can_move()
                             && u.position == src_pid
-                            && !already_pending.contains(&u.id)
+                            && !unavailable.contains(&u.id)
                     })
                     .map(|u| (u.health, u.id))
                     .collect();
@@ -339,7 +352,7 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
                     game.transient
                         .pending_moves
                         .push((nation_id, uid, capital_pid));
-                    already_pending.insert(uid);
+                    unavailable.insert(uid);
                     pulled += 1;
                 }
             }
@@ -567,12 +580,6 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
     // cap — surplus redistributes in one pass. We also bail if every chosen
     // destination equals the current source (otherwise the while loop would
     // spin forever when the only staging province IS the source).
-    let mut already_pending: std::collections::HashSet<crate::map::UnitId> = game
-        .transient
-        .pending_moves
-        .iter()
-        .map(|(_, uid, _)| *uid)
-        .collect();
     let mut dest_idx = 0usize;
     for (src_pid, src_surplus) in spread_sources {
         let mut remaining = src_surplus;
@@ -596,9 +603,7 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
                 .army
                 .iter()
                 .filter(|u| {
-                    u.unit_type.can_move()
-                        && u.position == src_pid
-                        && !already_pending.contains(&u.id)
+                    u.unit_type.can_move() && u.position == src_pid && !unavailable.contains(&u.id)
                 })
                 .max_by(|a, b| a.health.cmp(&b.health).then(b.id.0.cmp(&a.id.0)))
                 .map(|u| u.id);
@@ -615,7 +620,7 @@ fn ai_distribute_field_army(game: &mut GameState, nation_id: NationId, personali
             game.transient
                 .pending_moves
                 .push((nation_id, uid, actual_dest));
-            already_pending.insert(uid);
+            unavailable.insert(uid);
             remaining -= 1;
         }
     }
@@ -805,7 +810,7 @@ fn ai_build_forts(
 #[cfg(test)]
 fn ai_move_units_to_threatened(game: &mut GameState, nation_id: NationId) {
     let personality = get_personality(game, nation_id);
-    ai_distribute_field_army(game, nation_id, personality);
+    ai_distribute_field_army(game, nation_id, personality, &[]);
 }
 
 /// If AI has been at war for a prolonged time and is losing (lost provinces),
@@ -1403,7 +1408,7 @@ mod tests {
         pending_ai_cash_income: Vec::new(),
         next_unit_id: 6_000_000,};
 
-        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced);
+        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced, &[]);
 
         // Capital is Safe but we are at war: the AI must CONCENTRATE the
         // surplus on a decisive border instead of dispersing it across all
@@ -1570,7 +1575,7 @@ mod tests {
             next_unit_id: 6_000_000,
         };
 
-        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced);
+        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced, &[]);
 
         let to_b2 = game
             .transient
@@ -1595,11 +1600,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ai_concentrates_at_capital_when_landing_pending() {
-        // With a pending naval landing in flight, the capital is the
-        // embarkation point: surplus units must stay AT the capital
-        // instead of being shipped to the land border.
+    fn landing_distribution_game() -> GameState {
         use crate::map::{HexMap, Province};
         use crate::nation::{Nation, NationColor};
 
@@ -1696,7 +1697,7 @@ mod tests {
         let mut diplomacy = crate::diplomacy::DiplomacyState::new();
         diplomacy.declare_war(NationId(2), NationId(3));
 
-        let mut game = crate::test_game_state! {
+        crate::test_game_state! {
             turn: TurnNumber::new(1),
             difficulty: Difficulty::Normal,
             map_key: "test".to_string(),
@@ -1722,9 +1723,13 @@ mod tests {
             pending_ai_cash_spending: Vec::new(),
             pending_ai_cash_income: Vec::new(),
             next_unit_id: 6_000_000,
-        };
+        }
+    }
 
-        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced);
+    #[test]
+    fn ai_concentrates_at_capital_when_landing_pending() {
+        let mut game = landing_distribution_game();
+        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced, &[]);
 
         // No moves OUT of the capital — the units stay to embark.
         let from_capital = game
@@ -1744,6 +1749,69 @@ mod tests {
             "capital units must stay put when a landing is pending; got {} moves out",
             from_capital
         );
+    }
+
+    #[test]
+    fn ai_landing_cohort_embarks_while_surplus_redeploys() {
+        use crate::military::naval::NavalOperation;
+        use crate::military::ships::{Ship, ShipType};
+
+        let mut game = landing_distribution_game();
+        let attacker = NationId(2);
+        let defender = NationId(3);
+        let capital = ProvinceId(1);
+        let port = ProvinceId(2);
+        let target = ProvinceId(11);
+        game.turn = TurnNumber::new(5);
+        for pid in [port, target] {
+            let province = game.get_province_mut(pid).unwrap();
+            province.coastal = true;
+            province.ocean_coastal = true;
+        }
+
+        let nation = game.get_nation_mut(attacker).unwrap();
+        nation.economy.transport.freight_cars = 100;
+        for unit in &mut nation.military.army {
+            unit.position = port;
+            unit.unit_type = ArmyUnitType::Guards;
+        }
+        // The sixth unit is healthy enough to march but ranks below the lift cutoff.
+        let surplus = nation.military.army.last_mut().unwrap();
+        surplus.health = 90;
+        let surplus_id = surplus.id;
+        let mut ship = Ship::new(UnitId(7300), ShipType::ShipOfTheLine, attacker, 65);
+        ship.operation = Some(NavalOperation::Beachhead(target));
+        nation.military.warships.push(ship);
+
+        let nation = game.get_nation_mut(defender).unwrap();
+        nation.add_province(target);
+        nation.military.army.push(ArmyUnit::new(
+            UnitId(7400),
+            ArmyUnitType::Militia,
+            defender,
+            target,
+        ));
+
+        let session = crate::turn::begin_turn(&mut game);
+        assert!(game.transient.pending_attacks.contains(&(attacker, target)));
+        let moves: Vec<_> = game
+            .transient
+            .pending_moves
+            .iter()
+            .filter(|(owner, _, _)| *owner == attacker)
+            .copied()
+            .collect();
+        assert_eq!(moves, [(attacker, surplus_id, capital)]);
+
+        let report = crate::turn::finish_turn(&mut game, session);
+        let battle = report
+            .battles
+            .iter()
+            .find(|battle| battle.attacker == attacker && battle.province == target)
+            .expect("the AI assault resolves");
+        assert!(battle.is_naval_landing);
+        assert_eq!(battle.attacker_initial_count, 5);
+        assert!(battle.attacker_won);
     }
 
     #[test]
@@ -1890,7 +1958,7 @@ mod tests {
             next_unit_id: 6_000_000,
         };
 
-        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced);
+        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced, &[]);
 
         // The Schwerpunkt is Border (only border province). Capital is
         // non-adjacent to Border, but Mid bridges them. Surplus from
@@ -2024,7 +2092,7 @@ mod tests {
             next_unit_id: 6_000_000,
         };
 
-        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced);
+        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced, &[]);
 
         // Capital is adjacent to Border directly — no hop needed. All
         // moves go straight to Border.
@@ -2222,7 +2290,7 @@ mod tests {
             "enemy adjacent to capital province must trigger Nearby threat"
         );
 
-        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced);
+        ai_distribute_field_army(&mut game, NationId(2), AiPersonality::Balanced, &[]);
 
         let moves_to_capital: usize = game
             .transient

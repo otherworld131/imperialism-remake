@@ -117,8 +117,13 @@ pub fn run_ai_turns(game: &mut GameState) -> Vec<AiAction> {
         // it above other spending categories. `ai_naval_strategy` below still
         // adds one extra build when the AI is outmatched at sea mid-war.
         naval::ai_naval_strategy(game, *nation_id, &mut actions);
-        military::ai_military_strategy(game, *nation_id, &mut actions);
-        tactical::ai_tactical_decisions(game, *nation_id, &mut actions);
+        let landing_cohort = military::ai_military_strategy(game, *nation_id, &mut actions);
+        tactical::ai_tactical_decisions_with_landing(
+            game,
+            *nation_id,
+            &mut actions,
+            &landing_cohort,
+        );
         labor::ai_train_and_promote_workers(game, *nation_id);
         labor::ai_recruit_workers(game, *nation_id);
     }
