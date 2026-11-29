@@ -610,6 +610,19 @@ pub(crate) fn run_batch(args: &CliArgs) -> Result<(), Box<dyn std::error::Error>
                     "economy": economy.finish(&game, &report),
                     "diplomacy": diplomacy.finish(&game, &report),
                 });
+                if args.batch_decisions {
+                    turn["land_battles"] = json!(report.battles.iter().map(|battle| {
+                        json!({
+                            "attacker": battle.attacker.0,
+                            "defender": battle.defender.0,
+                            "province": battle.province.0,
+                            "attacker_won": battle.attacker_won,
+                            "final_owner": game.get_province(battle.province).map(|p| p.owner.0),
+                            "attacker_retreated": battle.retreated,
+                            "defender_retreated": battle.defender_retreated,
+                        })
+                    }).collect::<Vec<_>>());
+                }
                 if let Some(decisions) = game.transient.decision_trace.take() {
                     turn["decisions"] = serde_json::to_value(decisions)?;
                 }

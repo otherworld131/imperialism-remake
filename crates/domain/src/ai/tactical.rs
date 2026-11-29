@@ -165,6 +165,97 @@ pub(crate) fn capital_threat_level(game: &GameState, nation_id: NationId) -> Cap
     }
 }
 
+pub(super) fn capital_reserve(
+    game: &GameState,
+    personality: AiPersonality,
+    threat: CapitalThreat,
+) -> usize {
+    let config = super::lua_bridge::get_personality_config(game, personality)
+        .unwrap_or_else(|| panic!("missing AI personality configuration for {personality:?}"));
+    match threat {
+        CapitalThreat::Safe => config.capital_reserve_normal.unwrap_or_else(|| {
+            panic!("missing capital_reserve_normal for AI personality {personality:?}")
+        }),
+        CapitalThreat::Nearby | CapitalThreat::Imminent => {
+            config.capital_reserve_threatened.unwrap_or_else(|| {
+                panic!("missing capital_reserve_threatened for AI personality {personality:?}")
+            })
+        }
+    }
+}
+
+/// Mandatory recalls are known before choosing an assault. The tactical pass
+/// queues these same orders, so a unit cannot count toward both objectives.
+pub(super) fn capital_defense_orders(
+    game: &GameState,
+    nation_id: NationId,
+    threat: CapitalThreat,
+    reserve: usize,
+    unavailable: &std::collections::HashSet<UnitId>,
+) -> Vec<UnitId> {
+    if threat == CapitalThreat::Safe {
+        return Vec::new();
+    }
+    let nation = game.get_nation(nation_id).expect("known AI nation");
+    let capital = nation.capital_province_id;
+    let at_capital = nation
+        .military
+        .army
+        .iter()
+        .filter(|u| {
+            u.unit_type.can_move()
+                && game
+                    .transient
+                    .pending_moves
+                    .iter()
+                    .find(|(owner, id, _)| *owner == nation_id && *id == u.id)
+                    .map_or(u.position, |(_, _, dst)| *dst)
+                    == capital
+        })
+        .count();
+    let deficit = reserve.saturating_sub(at_capital);
+    if deficit == 0 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for (order, &source) in nation.province_ids.iter().enumerate() {
+        if source == capital {
+            continue;
+        }
+        let Some(province) = game.get_province(source) else {
+            continue;
+        };
+        let border = province
+            .tiles
+            .iter()
+            .flat_map(|t| t.neighbors())
+            .any(|hex| {
+                game.world
+                    .hex_map
+                    .get_tile(hex)
+                    .and_then(|tile| tile.province_id)
+                    .and_then(|pid| game.get_province(pid))
+                    .is_some_and(|p| {
+                        game.world
+                            .diplomacy
+                            .get_relation(nation_id, p.owner)
+                            .is_some_and(|r| r.at_war)
+                    })
+            });
+        for u in nation.military.army.iter().filter(|u| {
+            u.position == source && u.unit_type.can_move() && !unavailable.contains(&u.id)
+        }) {
+            candidates.push((border, order, std::cmp::Reverse(u.health), u.id));
+        }
+    }
+    candidates.sort_by_key(|&(border, order, hp, id)| (border, order, hp, id.0));
+    candidates
+        .into_iter()
+        .take(deficit)
+        .map(|(_, _, _, id)| id)
+        .collect()
+}
+
 /// Distribute the nation's field army each turn.
 ///
 /// Two phases:
@@ -194,23 +285,6 @@ fn ai_distribute_field_army(
     personality: AiPersonality,
     landing_cohort: &[UnitId],
 ) {
-    // ── Load Lua tunables (feature-gated) ───────────────────────────
-    let lua_cfg = super::lua_bridge::get_personality_config(game, personality);
-    let reserve_normal: usize = lua_cfg
-        .as_ref()
-        .and_then(|c| c.capital_reserve_normal)
-        .unwrap_or(2);
-
-    let reserve_threatened: usize = lua_cfg
-        .as_ref()
-        .and_then(|c| c.capital_reserve_threatened)
-        .unwrap_or(6);
-    // Phase 2: `max_redeploys_per_turn` is no longer enforced here. Distribution
-    // moves as many units as needed in a single turn; per-turn movement will
-    // be constrained by transport capacity in a future ticket. The Lua field
-    // is left in `LuaAiConfig` for that future work.
-    let _ = lua_cfg.as_ref().and_then(|c| c.max_redeploys_per_turn);
-
     // ── Snapshot the nation ────────────────────────────────────────
     let Some(nation) = game.get_nation(nation_id) else {
         return;
@@ -295,10 +369,7 @@ fn ai_distribute_field_army(
         }
     }
 
-    let capital_reserve_target = match threat {
-        CapitalThreat::Safe => reserve_normal,
-        CapitalThreat::Nearby | CapitalThreat::Imminent => reserve_threatened,
-    };
+    let capital_reserve_target = capital_reserve(game, personality, threat);
 
     // Combat excludes units that move. Keep the selected landing cohort
     // available while assigning both defensive and surplus movements.
@@ -309,54 +380,29 @@ fn ai_distribute_field_army(
         .collect();
 
     // ── Phase A: concentrate toward capital when threatened ─────────
-    if matches!(threat, CapitalThreat::Nearby | CapitalThreat::Imminent) {
-        let capital_have = *unit_counts.get(&capital_pid).unwrap_or(&0);
-        if capital_have < capital_reserve_target {
-            let deficit = capital_reserve_target - capital_have;
-            // Pull from interior first, then from border provinces that are
-            // NOT adjacent to the attacker-of-capital (cheapest to vacate).
-            let pull_sources: Vec<ProvinceId> = interior_provinces
-                .iter()
-                .chain(border_provinces.iter())
-                .copied()
-                .collect();
+    let defensive = capital_defense_orders(
+        game,
+        nation_id,
+        threat,
+        capital_reserve_target,
+        &unavailable,
+    );
+    for uid in defensive {
+        game.transient
+            .pending_moves
+            .push((nation_id, uid, capital_pid));
+        unavailable.insert(uid);
+    }
 
-            let mut pulled = 0;
-            for src_pid in pull_sources {
-                if pulled >= deficit {
-                    break;
-                }
-                let Some(nation) = game.get_nation(nation_id) else {
-                    return;
-                };
-                // Prefer healthiest units when redeploying so wounded units
-                // stay put and heal. Ties broken by unit id for determinism.
-                let mut candidates: Vec<(u8, crate::map::UnitId)> = nation
-                    .military
-                    .army
-                    .iter()
-                    .filter(|u| {
-                        u.unit_type.can_move()
-                            && u.position == src_pid
-                            && !unavailable.contains(&u.id)
-                    })
-                    .map(|u| (u.health, u.id))
-                    .collect();
-                candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.0.cmp(&b.1.0)));
-                let candidate_unit_ids: Vec<crate::map::UnitId> =
-                    candidates.into_iter().map(|(_, id)| id).collect();
-                for uid in candidate_unit_ids {
-                    if pulled >= deficit {
-                        break;
-                    }
-                    game.transient
-                        .pending_moves
-                        .push((nation_id, uid, capital_pid));
-                    unavailable.insert(uid);
-                    pulled += 1;
-                }
-            }
-        }
+    // A planned land operation already assigned its marches and stationary cohort.
+    if !landing_cohort.is_empty()
+        && !game
+            .transient
+            .pending_landings
+            .iter()
+            .any(|(owner, _, _)| *owner == nation_id)
+    {
+        return;
     }
 
     // ── Phase B: redistribute surplus units ─────────────────────────
@@ -446,9 +492,8 @@ fn ai_distribute_field_army(
             }
         }
         // Schwerpunkt: the single border province bordering the most enemy
-        // provinces. If multiple tie, prefer the one with the fewest units
-        // already there (so we reinforce the weak shoulder, not the strong
-        // one).
+        // provinces. If multiple tie, prefer the one with the most units
+        // already there to avoid shuttling the same army between equivalent borders.
         if dest_priority.is_empty() && !border_provinces.is_empty() {
             let best = border_provinces
                 .iter()
@@ -470,7 +515,7 @@ fn ai_distribute_field_army(
                     let have = *unit_counts.get(&pid).unwrap_or(&0);
                     Some((pid, enemy_neighbours, have))
                 })
-                .max_by_key(|&(_, n, have)| (n, std::cmp::Reverse(have)));
+                .max_by_key(|&(pid, n, have)| (n, have, std::cmp::Reverse(pid.0)));
             if let Some((pid, _, _)) = best {
                 dest_priority.push(pid);
             }

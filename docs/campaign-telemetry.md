@@ -126,6 +126,13 @@ at food resolution. Join
 these rows to `economy` by turn and nation ID for actual fruit production,
 freight overflow and market imports. [Transport flow](findings.md#transport-and-warehouse-deliveries)
 
+When `--batch-decisions` is combined with `--batch-trace`, each `turn` record
+also includes `land_battles`. Its ordered entries record attacker, defender,
+province, whether the attacker won the battle, and the province's final owner
+after all same-turn battles. Comparing battle results with final ownership
+distinguishes an initial win from a capture reversed by counterattack; the
+separate retreat flags explain how either side left the field.
+
 ## Cohort analysis
 
 Run `python3 tools/campaign_metrics.py replay.jsonl --prefix random-` on the

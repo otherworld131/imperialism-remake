@@ -3,9 +3,9 @@
 How land battles resolve in the current build.
 
 The authoritative implementation is `crates/domain/src/military/combat.rs`.
-The AI's pre-fight estimator (which the AI uses to decide whether to
-attack or retreat) lives in `crates/domain/src/military/strength.rs` and
-shares the same `GameConfig` knobs so it stays in sync with the resolver.
+The AI's pre-fight strength gate (also used for pre-battle retreat) lives in
+`crates/domain/src/military/strength.rs`. The AI then previews eligible land
+assaults with the resolver before issuing an order.
 
 ---
 
@@ -231,14 +231,29 @@ force_strength = (Σ s(u)) × general_bonus + entrenchment
 - Garrison entrenchment is added at force level (same gate as the
   resolver: `arrived_turn < current_turn`).
 
-The estimator does not model concentrate-fire targeting — it treats the
-side's strength as a Lanchester-summed pool, which is a reasonable
-approximation for "should I attack" but is not the source of truth for
-who wins. The resolver is.
+The estimator does not model concentrate-fire targeting — it treats each
+side's strength as a pooled approximation. The resolver decides who wins.
 
 The pre-attack gate compares `our_strength` vs `their_strength × ratio`
 (where `ratio` is the personality's `attack_fp_vs_minor` /
 `attack_fp_vs_gp`).
+
+### AI land campaign planning
+
+For each ranked, legal adjacent land target, the AI uses the stationary
+attacking units that can fight this turn. It first applies the personality's
+strength gate, then previews the assault with the normal battle resolver. If
+the assault wins, it previews the original defender's eligible same-turn
+counterattack against the surviving occupiers and any militia that would flow
+into the captured province. It chooses the first ranked target expected to
+remain owned at the end of combat. Other nations' orders can still change the
+actual outcome before resolution.
+
+When no land target is ready, the AI can stage eligible reinforcements along
+adjacent friendly provinces toward a target whose projected force can win and
+hold. It moves one leg per turn, keeps the planned front stationary, and
+rechecks the situation each turn. Capital reserves and exposed border posts
+remain protected. Naval landing selection follows its separate policy.
 
 ---
 

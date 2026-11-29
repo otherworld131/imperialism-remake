@@ -4516,7 +4516,7 @@ fn resolve_combat(
 ///
 /// Owned provinces neighboring a battle province that the defender could
 /// retreat into. The battle province itself is excluded.
-fn defender_retreat_neighbors(
+pub(crate) fn defender_retreat_neighbors(
     game: &GameState,
     defender_id: NationId,
     battle_province: ProvinceId,
@@ -4549,7 +4549,7 @@ fn defender_retreat_neighbors(
 /// - Attacker thresholds come from the attacker's Lua personality config,
 ///   defender thresholds from the defender's — so each side's retreat
 ///   tuning reflects its own personality.
-fn build_battle_config(
+pub(crate) fn build_battle_config(
     game: &GameState,
     attacker_id: NationId,
     defender_id: NationId,
@@ -4708,101 +4708,73 @@ fn place_defender_retreat(
 /// unit `position` fields are updated in place — no units are created or
 /// destroyed here.
 fn rebalance_militia_into(game: &mut GameState, new_owner: NationId, province: ProvinceId) {
-    // Always refresh the target province's cache on exit — the caller may
-    // have just transferred ownership (cache still reflects the old
-    // owner's militia) and any early return path below still has to leave
-    // the cache consistent.
-    let default_garrison = {
-        let gc = &game.game_data.game_config;
-        match game.get_nation(new_owner) {
-            Some(n) if n.is_great_power() => gc.default_garrison_per_province as u8,
-            Some(_) => gc.minor_default_garrison as u8,
-            None => {
-                sync_garrison_cache(game, province);
-                return;
+    let neighbors = defender_retreat_neighbors(game, new_owner, province);
+    let selected = occupation_militia(game, new_owner, province, &neighbors);
+    if let Some(nation) = game.get_nation_mut(new_owner) {
+        for militia in selected {
+            if let Some(unit) = nation.military.army.iter_mut().find(|u| u.id == militia.id) {
+                *unit = militia;
             }
         }
-    };
-    // Snapshot neighbors that the new owner owns and are adjacent to the
-    // target province.
-    let Some(target_prov) = game.get_province(province) else {
-        sync_garrison_cache(game, province);
-        return;
-    };
-    let target_snapshot = target_prov.clone();
-    let Some(n) = game.get_nation(new_owner) else {
-        sync_garrison_cache(game, province);
-        return;
-    };
-    let mut neighbors: Vec<ProvinceId> = n
-        .province_ids
-        .iter()
-        .copied()
-        .filter(|&pid| pid != province)
-        .filter(|&pid| {
-            game.get_province(pid).is_some_and(|p| {
-                crate::map::provinces_are_adjacent(&game.world.hex_map, &target_snapshot, p)
-            })
-        })
-        .collect();
-    if neighbors.is_empty() {
-        sync_garrison_cache(game, province);
-        return;
-    }
-
-    let mut current_at_target = n.militia_at(province);
-    if current_at_target >= default_garrison as usize {
-        sync_garrison_cache(game, province);
-        return; // already full
-    }
-    // Greedy pull: repeatedly pick the neighbor with the most excess militia.
-    loop {
-        if current_at_target >= default_garrison as usize {
-            break;
-        }
-        // Find best neighbor: highest militia_at above default.
-        let mut best: Option<(ProvinceId, usize)> = None;
-        for &pid in &neighbors {
-            let have = game
-                .get_nation(new_owner)
-                .map(|n| n.militia_at(pid))
-                .unwrap_or(0);
-            if have > default_garrison as usize {
-                let excess = have - default_garrison as usize;
-                if best.map(|(_, e)| excess > e).unwrap_or(true) {
-                    best = Some((pid, excess));
-                }
-            }
-        }
-        let Some((src_pid, _)) = best else {
-            break; // no neighbor has excess
-        };
-        let current_turn = game.turn.0;
-        // Move one militia from src_pid to province.
-        let moved_id = {
-            let Some(nm) = game.get_nation_mut(new_owner) else {
-                break;
-            };
-            let Some(unit) = nm.military.army.iter_mut().find(|u| {
-                u.position == src_pid
-                    && u.unit_type == crate::military::units::ArmyUnitType::Minutemen
-            }) else {
-                // Shouldn't happen — we just counted them above — but stay safe.
-                break;
-            };
-            unit.position = province;
-            unit.arrived_turn = current_turn;
-            unit.id
-        };
-        let _ = moved_id;
-        sync_garrison_cache(game, src_pid);
-        current_at_target += 1;
     }
     sync_garrison_cache(game, province);
-    neighbors.sort_by_key(|p| p.0); // deterministic ordering for cache refresh
     for pid in neighbors {
         sync_garrison_cache(game, pid);
     }
+}
+
+/// Select surplus militia from the most overstocked adjacent province first.
+/// The combat preview needs the same arriving defenders as a resolved conquest.
+pub(crate) fn occupation_militia(
+    game: &GameState,
+    owner: NationId,
+    province: ProvinceId,
+    neighbors: &[ProvinceId],
+) -> Vec<ArmyUnit> {
+    let Some(nation) = game.get_nation(owner) else {
+        return Vec::new();
+    };
+    let config = &game.game_data.game_config;
+    let quota = if nation.is_great_power() {
+        config.default_garrison_per_province
+    } else {
+        config.minor_default_garrison
+    } as u8 as usize;
+    let needed = quota.saturating_sub(nation.militia_at(province));
+    if needed == 0 {
+        return Vec::new();
+    }
+    let mut sources: Vec<_> = neighbors
+        .iter()
+        .map(|&pid| {
+            nation
+                .military
+                .army
+                .iter()
+                .filter(|u| u.position == pid && u.unit_type == ArmyUnitType::Minutemen)
+                .collect::<std::collections::VecDeque<_>>()
+        })
+        .collect();
+    let mut result = Vec::new();
+    for _ in 0..needed {
+        let Some(source) = sources
+            .iter_mut()
+            .enumerate()
+            .filter(|(_, group)| group.len() > quota)
+            .max_by_key(|(idx, group)| (group.len(), std::cmp::Reverse(*idx)))
+            .map(|(_, group)| group)
+        else {
+            break;
+        };
+        let mut militia = source
+            .pop_front()
+            .expect("source has excess militia")
+            .clone();
+        militia.position = province;
+        militia.arrived_turn = game.turn.0;
+        result.push(militia);
+    }
+    result
 }
 
 /// Rest heals units (Trello card #20): any living army unit that did not

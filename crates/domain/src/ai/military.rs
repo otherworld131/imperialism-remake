@@ -1,9 +1,12 @@
 #![allow(unused_labels)]
+#[path = "land_campaign.rs"]
+mod land_campaign;
 use crate::game_state::GameState;
 #[cfg(test)]
 use crate::military::units::ArmyUnit;
 use crate::military::units::ArmyUnitType;
 use crate::types::*;
+use land_campaign::{LandFront, LandTarget, RankedTarget};
 
 #[cfg(test)]
 use super::common::AiPersonality;
@@ -1035,7 +1038,7 @@ pub(crate) fn ai_declare_wars(
 /// - If at war and has >= 4 army units, queue an attack on the enemy's weakest province
 /// - Upgrade units when tech allows (call unit_type.upgrade_to(), check if prereq tech is researched)
 ///
-/// Returns the selected attack’s naval cohort for same-turn movement planning.
+/// Returns units reserved for a landing, land assault, or reinforcement march.
 /// War declaration is handled separately by `ai_declare_wars`.
 pub(crate) fn ai_military_strategy(
     game: &mut GameState,
@@ -1076,14 +1079,6 @@ pub(crate) fn ai_military_strategy(
         .map(|n| n.id)
         .collect();
 
-    // Phase 2: the attack decision is FP-based, not unit-count-based. For
-    // each candidate province we compare *our forward FP* (units positioned
-    // in, or being moved to, provinces adjacent to the target) to *their
-    // local FP* (stationed field army + militia garrison + garrison
-    // artillery, using raw FP without the 1.2× defender or +8 militia
-    // entrenchment bonuses). Generals drop out of both sides because their
-    // FP is zero. Aggressive personalities use a lower ratio (willing to
-    // engage at less than 1:1 raw FP).
     let personality = get_personality(game, nation_id);
     let pc_tactical = PersonalityConfig::for_personality(personality);
     let (attack_fp_vs_minor, attack_fp_vs_gp, rest_health_threshold, capital_save_for_last_penalty) = {
@@ -1110,12 +1105,17 @@ pub(crate) fn ai_military_strategy(
             .get_nation(nation_id)
             .map(|n| n.province_ids.clone())
             .unwrap_or_default();
-        // F-006: we used to count pending_move destinations toward forward
-        // FP, but `resolve_combat` excludes moved units from the attacker
-        // cohort the same turn they move (see `moved_unit_ids` filter in
-        // `processor.rs`), so redistributed units cannot actually fight
-        // this turn. Forward FP now uses only current position — units
-        // redistributed this turn will count in the NEXT turn's decision.
+        let threat = super::tactical::capital_threat_level(game, nation_id);
+        let reserve = super::tactical::capital_reserve(game, personality, threat);
+        let mut unavailable: std::collections::HashSet<_> = game
+            .transient
+            .pending_moves
+            .iter()
+            .map(|(_, id, _)| *id)
+            .collect();
+        let recalls =
+            super::tactical::capital_defense_orders(game, nation_id, threat, reserve, &unavailable);
+        unavailable.extend(recalls);
         for &enemy_id in &enemies {
             let enemy_is_gp = game
                 .get_nation(enemy_id)
@@ -1189,24 +1189,7 @@ pub(crate) fn ai_military_strategy(
                     }
 
                     let tile_count = prov.tiles.len();
-                    let game_cfg = &game.game_data.game_config;
 
-                    // Our forward cohort: movable units whose current position
-                    // is in a province adjacent to the target. When a naval
-                    // landing is pending, we also assemble the naval cohort
-                    // the same way `resolve_combat` does — units in coastal
-                    // attacker-owned provinces (excluding already-adjacent
-                    // ones) capped by beachhead capacity, highest FP first.
-                    // Card #20: wounded units below `rest_health_threshold`
-                    // are excluded so they stay in place and heal.
-                    //
-                    // Card #478: we now keep the actual `ArmyUnit` clones so
-                    // the strength estimator can apply role-aware multipliers
-                    // (charge bonus, artillery melee penalty, range advantage,
-                    // Lanchester durability). The `_their_local_fp` /
-                    // `_our_forward_fp` legacy values stay only as a
-                    // sanity-check / fallback signal and are no longer the
-                    // attack gate.
                     let (mut land_units, naval_candidate_units): (
                         Vec<crate::military::ArmyUnit>,
                         Vec<crate::military::ArmyUnit>,
@@ -1219,7 +1202,9 @@ pub(crate) fn ai_military_strategy(
                                 if !u.unit_type.can_move() {
                                     continue;
                                 }
-                                if u.health < rest_health_threshold {
+                                if u.health < rest_health_threshold
+                                    || (!has_landing && unavailable.contains(&u.id))
+                                {
                                     continue;
                                 }
                                 if adjacent_owned_pids.contains(&u.position) {
@@ -1287,88 +1272,18 @@ pub(crate) fn ai_military_strategy(
                         })
                         .unwrap_or_default();
 
-                    let attacker_has_siege = our_units.iter().any(|u| {
-                        matches!(
-                            u.unit_type,
-                            crate::military::ArmyUnitType::SiegeArtillery
-                                | crate::military::ArmyUnitType::RailroadGuns
-                        )
-                    });
-                    let prov_fort_level = game
-                        .world
-                        .hex_map
-                        .get_tile(prov.capital_tile)
-                        .map(|t| {
-                            if t.infrastructure.has_fort {
-                                t.infrastructure.fort_level
-                            } else {
-                                0
-                            }
-                        })
-                        .unwrap_or(0);
-                    let prov_terrain = game
-                        .world
-                        .hex_map
-                        .get_tile(prov.capital_tile)
-                        .map(|t| t.terrain());
-                    let our_max_r = our_units
-                        .iter()
-                        .filter(|u| u.is_alive())
-                        .map(|u| u.unit_type.stats().range)
-                        .max()
-                        .unwrap_or(0);
-                    let their_max_r = their_units
-                        .iter()
-                        .filter(|u| u.is_alive())
-                        .map(|u| u.unit_type.stats().range)
-                        .max()
-                        .unwrap_or(0);
-                    let attacker_ctx = crate::military::StrengthCtx {
-                        terrain: prov_terrain,
-                        fort_level: prov_fort_level,
-                        attacker_has_siege,
-                        opponent_max_range: their_max_r,
-                        distance: 1,
-                        current_turn: game.turn.0,
+                    let target = LandTarget {
+                        province: prov.id,
+                        attacker: nation_id,
+                        defender: enemy_id,
+                        front: adjacent_owned_pids,
+                        defenders: their_units,
+                        ratio: if enemy_is_gp {
+                            attack_fp_vs_gp
+                        } else {
+                            attack_fp_vs_minor
+                        },
                     };
-                    let defender_ctx = crate::military::StrengthCtx {
-                        terrain: prov_terrain,
-                        fort_level: prov_fort_level,
-                        attacker_has_siege,
-                        opponent_max_range: our_max_r,
-                        distance: 1,
-                        current_turn: game.turn.0,
-                    };
-                    let our_strength = crate::military::force_strength(
-                        &our_units,
-                        crate::military::BattleRole::Attacker,
-                        &attacker_ctx,
-                        game_cfg,
-                    );
-                    let their_strength = crate::military::force_strength(
-                        &their_units,
-                        crate::military::BattleRole::Defender,
-                        &defender_ctx,
-                        game_cfg,
-                    );
-
-                    // Card #478: strength-based attack acceptance. Replaces
-                    // the legacy fp×terrain×fort comparison with a role-aware
-                    // estimator that mirrors what the resolver actually does
-                    // (charge bonus, artillery melee penalty, range advantage,
-                    // Lanchester durability, garrison entrenchment).
-                    // `attack_fp_vs_*` thresholds are reused as strength ratios
-                    // since their tuning intent — "how decisive must my
-                    // advantage be?" — is unchanged.
-                    let ratio = if enemy_is_gp {
-                        attack_fp_vs_gp
-                    } else {
-                        attack_fp_vs_minor
-                    };
-                    if our_strength < their_strength * ratio {
-                        continue;
-                    }
-
                     // Legacy score uses stationed unit count for tie-breaking;
                     // recompute a cheap integer proxy from the FP sum.
                     let stationed = enemy_stationed_fp
@@ -1421,36 +1336,70 @@ pub(crate) fn ai_military_strategy(
                         }
                     }
 
-                    let landing_cohort = if landing.is_some_and(|(_, _, since)| *since < game.turn)
-                    {
-                        our_units[land_unit_count..]
-                            .iter()
-                            .map(|unit| unit.id)
-                            .collect()
+                    let operation = if has_landing {
+                        if !target.meets_strength_ratio(game, &our_units, game.turn.0) {
+                            continue;
+                        }
+                        let reserved = if landing.is_some_and(|(_, _, since)| *since < game.turn) {
+                            our_units[land_unit_count..].iter().map(|u| u.id).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        RankedTarget::Landing(reserved)
                     } else {
-                        Vec::new()
+                        RankedTarget::Land(target, our_units)
                     };
-                    candidates.push((prov.id, score, landing_cohort));
+                    candidates.push((score, prov.id, operation));
                 }
             }
         }
 
-        // Sort by score ascending (best target first)
-        candidates.sort_by_key(|(_, score, _)| *score);
-
-        if let Some((target_prov, _, landing_cohort)) = candidates.into_iter().next() {
-            // Only queue if not already pending
-            let already_pending = game
-                .transient
-                .pending_attacks
-                .iter()
-                .any(|(a, p)| *a == nation_id && *p == target_prov);
-            if !already_pending {
-                game.transient
-                    .pending_attacks
-                    .push((nation_id, target_prov));
+        candidates.sort_by_key(|&(score, pid, _)| (score, pid.0));
+        for (_, pid, candidate) in &candidates {
+            let reserved = match candidate {
+                RankedTarget::Landing(cohort) => cohort.clone(),
+                RankedTarget::Land(target, units) => {
+                    if !target.durable(game, units, &unavailable, game.turn.0) {
+                        continue;
+                    }
+                    units.iter().map(|u| u.id).collect()
+                }
+            };
+            if !game.transient.pending_attacks.contains(&(nation_id, *pid)) {
+                game.transient.pending_attacks.push((nation_id, *pid));
             }
-            return landing_cohort;
+            return reserved;
+        }
+
+        // Pending landings own the embarkation and surplus movement policy.
+        if !candidates.is_empty()
+            && !game
+                .transient
+                .pending_landings
+                .iter()
+                .any(|(owner, _, _)| *owner == nation_id)
+        {
+            let front = LandFront::new(
+                game,
+                nation_id,
+                &enemies,
+                reserve,
+                rest_health_threshold,
+                &unavailable,
+            );
+            for (_, _, candidate) in candidates {
+                if let RankedTarget::Land(target, units) = candidate
+                    && let Some(marches) =
+                        front.staging_marches(game, &target, &units, &unavailable)
+                {
+                    let mut reserved: Vec<_> = units.iter().map(|u| u.id).collect();
+                    for (uid, next) in marches {
+                        game.transient.pending_moves.push((nation_id, uid, next));
+                        reserved.push(uid);
+                    }
+                    return reserved;
+                }
+            }
         }
     }
     Vec::new()

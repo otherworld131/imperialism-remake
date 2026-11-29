@@ -85,6 +85,19 @@ fn checkpoint_replay_and_decision_capture_preserve_turn_results() {
         .unwrap()
         .remove("decisions")
         .unwrap();
+    let land_battles = traced[1]["data"]
+        .as_object_mut()
+        .unwrap()
+        .remove("land_battles")
+        .unwrap();
+    let land_battles = land_battles.as_array().unwrap();
+    for battle in land_battles {
+        assert!(battle["attacker"].is_number());
+        assert!(battle["defender"].is_number());
+        assert!(battle["province"].is_number());
+        assert!(battle["attacker_won"].is_boolean());
+        assert!(battle["final_owner"].is_number());
+    }
     let meals = decisions["meals"].as_array().unwrap();
     assert!(!meals.is_empty());
     assert_eq!(meals[0]["phase"], "food_consumption");
