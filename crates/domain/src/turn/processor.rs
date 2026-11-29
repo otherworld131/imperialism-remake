@@ -3272,206 +3272,193 @@ fn can_attack_province(
     false
 }
 
-/// Resolve military unit movement from pending_moves.
-///
-/// For each pending move:
-/// 1. Validate the unit exists in the nation's army
-/// 2. If destination is owned by the nation, move the unit there
-/// 3. If destination is owned by an enemy at war, convert to a pending_attack instead
-/// 4. Otherwise, reject the move
+/// Friendly positions at combat time, after the shared military rail budget
+/// has been spent in firepower order. Failed and no-op orders stay stationary.
+#[derive(Default)]
+pub(crate) struct MilitaryMovement {
+    destinations: HashMap<crate::map::UnitId, ProvinceId>,
+    remaining_rail: HashMap<NationId, u32>,
+    orders: Vec<(NationId, crate::map::UnitId, ProvinceId, MilitaryMove)>,
+}
+
+enum MilitaryMove {
+    Friendly,
+    RailBlocked { needed: u32, available: u32 },
+    Foreign,
+}
+
+impl MilitaryMovement {
+    pub(crate) fn position(&self, unit: &ArmyUnit) -> ProvinceId {
+        self.destinations
+            .get(&unit.id)
+            .copied()
+            .unwrap_or(unit.position)
+    }
+
+    pub(crate) fn moved(&self, id: crate::map::UnitId) -> bool {
+        self.destinations.contains_key(&id)
+    }
+
+    pub(crate) fn rail_available(&self, nation: &crate::nation::Nation) -> u32 {
+        self.remaining_rail[&nation.id]
+    }
+}
+
+/// Adjacent marches use no military freight. A strategic move costs five
+/// freight cars per armament point (manual p. 47).
+pub(crate) fn military_rail_cost(
+    game: &GameState,
+    unit: &ArmyUnit,
+    from: ProvinceId,
+    to: ProvinceId,
+) -> u32 {
+    match (game.get_province(from), game.get_province(to)) {
+        (Some(src), Some(dst))
+            if !crate::map::provinces_are_adjacent(&game.world.hex_map, src, dst) =>
+        {
+            5 * crate::economy::transport::unit_transport_size(unit)
+        }
+        _ => 0,
+    }
+}
+
+pub(crate) fn project_military_movement(game: &GameState) -> MilitaryMovement {
+    // AI planning precedes resolve_transport, which publishes this capacity
+    // to logistics.rail_total before military movement. Cars queued for
+    // construction are built after that snapshot.
+    plan_military_movement(game, |n| n.economy.transport.total_capacity())
+}
+
+fn plan_military_movement(
+    game: &GameState,
+    capacity: impl Fn(&crate::nation::Nation) -> u32,
+) -> MilitaryMovement {
+    let mut result = MilitaryMovement {
+        remaining_rail: game
+            .world
+            .nations
+            .iter()
+            .map(|n| (n.id, capacity(n)))
+            .collect(),
+        ..MilitaryMovement::default()
+    };
+    let mut moves = game.transient.pending_moves.clone();
+    moves.sort_by_cached_key(|&(owner, uid, _)| {
+        let fp = game
+            .get_nation(owner)
+            .and_then(|n| n.military.army.iter().find(|u| u.id == uid))
+            .map_or(0, |u| u.unit_type.stats().firepower);
+        (owner, std::cmp::Reverse(fp))
+    });
+    for (owner, uid, dest) in moves {
+        let Some(prov) = game.get_province(dest) else {
+            continue;
+        };
+        let nation = game.get_nation(owner);
+        if nation.is_some_and(|n| n.diplomacy.is_in_anarchy) {
+            continue;
+        }
+        let order = if prov.owner != owner {
+            MilitaryMove::Foreign
+        } else {
+            let Some(nation) = nation else {
+                continue;
+            };
+            let Some(unit) = nation.military.army.iter().find(|u| u.id == uid) else {
+                continue;
+            };
+            let source = result.position(unit);
+            if !unit.unit_type.can_move() || source == dest {
+                continue;
+            }
+            let needed = military_rail_cost(game, unit, source, dest);
+            let available = result.rail_available(nation);
+            if needed > available {
+                MilitaryMove::RailBlocked { needed, available }
+            } else {
+                result.remaining_rail.insert(owner, available - needed);
+                result.destinations.insert(uid, dest);
+                MilitaryMove::Friendly
+            }
+        };
+        result.orders.push((owner, uid, dest, order));
+    }
+    result
+}
+
 fn resolve_military_movement(
     game: &mut GameState,
     report: &mut TurnReport,
 ) -> HashSet<crate::map::UnitId> {
-    let mut moved_unit_ids: HashSet<crate::map::UnitId> = HashSet::new();
-    // Per-nation rail freight consumed by military moves this turn (separate from
-    // resource-delivery freight_committed so the two don't interfere in the rail gate).
-    let mut rail_committed_military: HashMap<NationId, u32> = HashMap::new();
-    let mut moves: Vec<(NationId, crate::map::UnitId, ProvinceId)> =
-        game.transient.pending_moves.drain(..).collect();
-
-    // Sort moves so highest-firepower units (highest strategic value) are
-    // processed first within each nation. When freight capacity runs out, the
-    // most powerful units get through; low-value surplus moves are dropped.
-    moves.sort_by(|a, b| {
-        a.0.cmp(&b.0).then_with(|| {
-            let fp = |nid: NationId, uid: crate::map::UnitId| -> u32 {
-                game.world
-                    .nations
-                    .iter()
-                    .find(|n| n.id == nid)
-                    .and_then(|n| n.military.army.iter().find(|u| u.id == uid))
-                    .map(|u| u.unit_type.stats().firepower)
-                    .unwrap_or(0)
-            };
-            fp(b.0, b.1).cmp(&fp(a.0, a.1))
-        })
-    });
-
-    for (nation_id, unit_id, dest_province_id) in moves {
-        // Anarchic nations' armies don't move
-        if game
-            .get_nation(nation_id)
-            .is_some_and(|n| n.diplomacy.is_in_anarchy)
-        {
-            continue;
-        }
-
-        // Look up the destination province owner
-        let dest_owner = match game.get_province(dest_province_id) {
-            Some(p) => p.owner,
-            None => continue,
-        };
-        let dest_name = game
+    let plan = plan_military_movement(game, |n| n.economy.logistics.rail_total);
+    game.transient.pending_moves.clear();
+    for (nation_id, unit_id, dest_province_id, order) in plan.orders {
+        let destination = game
             .get_province(dest_province_id)
-            .map(|p| p.name.clone())
-            .unwrap_or_else(|| "Unknown".to_string());
-
-        if dest_owner == nation_id {
-            // Friendly province: check if unit can move and whether the freight
-            // budget allows a rail-strategic (non-adjacent) redeployment.
-
-            // Extract unit data before any mutable borrows.
-            let unit_data = game
-                .world
-                .nations
-                .iter()
-                .find(|n| n.id == nation_id)
-                .and_then(|n| n.military.army.iter().find(|u| u.id == unit_id))
-                .map(|u| {
-                    (
-                        u.position,
-                        !u.unit_type.can_move(),
-                        crate::economy::transport::unit_transport_size(u),
-                        format!("{:?}", u.unit_type),
-                    )
-                });
-            let Some((src_pos, cannot_move, transport_size, unit_type)) = unit_data else {
-                continue;
-            };
-
-            if cannot_move {
-                // Militia and garrison artillery cannot leave their home province.
-                continue;
-            }
-
-            // No-op move: destination equals the unit's current position. Drop
-            // it silently and DO NOT mark the unit as moved, so it heals this
-            // turn. AI redistribution can otherwise enqueue trivial reshuffles
-            // that keep a unit perpetually flagged as "moved".
-            if dest_province_id == src_pos {
-                continue;
-            }
-
-            // Non-adjacent moves use the rail network: 5 freight cars per armament
-            // point (manual p. 47).  Adjacent moves are free marches.
-            let is_non_adjacent = {
-                let src = game.world.provinces.iter().find(|p| p.id == src_pos);
-                let dst = game
-                    .world
-                    .provinces
-                    .iter()
-                    .find(|p| p.id == dest_province_id);
-                match (src, dst) {
-                    (Some(s), Some(d)) => {
-                        !crate::map::provinces_are_adjacent(&game.world.hex_map, s, d)
-                    }
-                    _ => false,
-                }
-            };
-
-            if is_non_adjacent {
-                let rail_cost = 5 * transport_size;
-                // Strategic military redeployment draws from its own pool sized
-                // by `rail_total`, independent of resource freight. Resource
-                // delivery routinely consumes 100% of `freight_committed` on
-                // mature empires; netting that off here would leave the army
-                // with zero capacity to move and the front would never form.
-                // The only subtraction is rail already used by earlier
-                // military moves processed this turn.
-                let mil_rail_used = rail_committed_military
-                    .get(&nation_id)
-                    .copied()
-                    .unwrap_or(0);
-                let rail_available = game
-                    .world
-                    .nations
-                    .iter()
-                    .find(|n| n.id == nation_id)
-                    .map(|n| n.economy.logistics.rail_total.saturating_sub(mil_rail_used))
-                    .unwrap_or(0);
-                if rail_cost > rail_available {
-                    report.unit_movements.push((
-                        nation_id,
-                        format!(
-                            "{} rail move to {} blocked — need {} freight cars, {} available",
-                            unit_type, dest_name, rail_cost, rail_available
-                        ),
-                    ));
-                    continue;
-                }
-            }
-
-            // Perform the move. Military rail usage is tracked in
-            // `rail_committed_military` purely so subsequent moves within
-            // the same turn see the budget shrink; it does NOT flow into
-            // `freight_committed` (resource freight is a separate pool).
-            if let Some(nation) = game.get_nation_mut(nation_id)
-                && let Some(unit) = nation.military.army.iter_mut().find(|u| u.id == unit_id)
-            {
+            .expect("validated destination");
+        let dest_owner = destination.owner;
+        let dest_name = destination.name.clone();
+        match order {
+            MilitaryMove::Friendly => {
+                let unit = game
+                    .get_nation_mut(nation_id)
+                    .and_then(|n| n.military.army.iter_mut().find(|u| u.id == unit_id))
+                    .expect("validated mover");
                 unit.position = dest_province_id;
+                report.unit_movements.push((
+                    nation_id,
+                    format!("{:?} moved to {}", unit.unit_type, dest_name),
+                ));
             }
-            if is_non_adjacent {
-                let rail_cost = 5 * transport_size;
-                *rail_committed_military.entry(nation_id).or_insert(0) += rail_cost;
+            MilitaryMove::RailBlocked { needed, available } => {
+                let unit = game
+                    .get_nation(nation_id)
+                    .and_then(|n| n.military.army.iter().find(|u| u.id == unit_id))
+                    .expect("validated mover");
+                report.unit_movements.push((
+                    nation_id,
+                    format!(
+                        "{:?} rail move to {} blocked — need {} freight cars, {} available",
+                        unit.unit_type, dest_name, needed, available
+                    ),
+                ));
             }
-            moved_unit_ids.insert(unit_id);
-            report
-                .unit_movements
-                .push((nation_id, format!("{} moved to {}", unit_type, dest_name)));
-        } else {
-            // Check if at war with the destination owner, or if target is anarchic
-            let at_war = game
-                .world
-                .diplomacy
-                .get_relation(nation_id, dest_owner)
-                .is_some_and(|r| r.at_war);
-            let target_is_anarchic = game
-                .get_nation(dest_owner)
-                .is_some_and(|n| n.diplomacy.is_in_anarchy);
-            if at_war || target_is_anarchic {
-                // Validate adjacency: attacker must own an adjacent province
-                // or have an active landing site on the target.
-                if can_attack_province(game, nation_id, dest_province_id) {
-                    game.transient
-                        .pending_attacks
-                        .push((nation_id, dest_province_id));
-                    report.unit_movements.push((
-                        nation_id,
-                        format!("Attack ordered on {} (enemy territory)", dest_name),
-                    ));
-                } else {
-                    // Province is not adjacent and no active landing site
-                    report.unit_movements.push((
-                        nation_id,
-                        format!(
-                            "Cannot attack {} — not adjacent and no naval landing site",
-                            dest_name
-                        ),
-                    ));
+            MilitaryMove::Foreign => {
+                // Check if at war with the destination owner, or if target is anarchic
+                let at_war = game
+                    .world
+                    .diplomacy
+                    .get_relation(nation_id, dest_owner)
+                    .is_some_and(|r| r.at_war);
+                let target_is_anarchic = game
+                    .get_nation(dest_owner)
+                    .is_some_and(|n| n.diplomacy.is_in_anarchy);
+                if at_war || target_is_anarchic {
+                    // Validate adjacency: attacker must own an adjacent province
+                    // or have an active landing site on the target.
+                    if can_attack_province(game, nation_id, dest_province_id) {
+                        game.transient
+                            .pending_attacks
+                            .push((nation_id, dest_province_id));
+                        report.unit_movements.push((
+                            nation_id,
+                            format!("Attack ordered on {} (enemy territory)", dest_name),
+                        ));
+                    } else {
+                        // Province is not adjacent and no active landing site
+                        report.unit_movements.push((
+                            nation_id,
+                            format!(
+                                "Cannot attack {} — not adjacent and no naval landing site",
+                                dest_name
+                            ),
+                        ));
+                    }
                 }
             }
-            // Otherwise ignore the invalid move
         }
     }
-
-    // Military rail usage is intentionally NOT merged into freight_committed /
-    // freight_unused: those numbers belong to the resource transport pool, and
-    // mixing them in produced the bug where a fully-committed resource budget
-    // (very common on mature AI empires) starved the army of all redeployment
-    // capacity. Military redeployment now has its own pool sized by rail_total.
-
-    moved_unit_ids
+    plan.destinations.into_keys().collect()
 }
 
 /// Resolve combat for all pending attacks.

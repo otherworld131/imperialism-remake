@@ -249,6 +249,11 @@ into the captured province. It chooses the first ranked target expected to
 remain owned at the end of combat. Other nations' orders can still change the
 actual outcome before resolution.
 
+The forecast applies queued friendly movement in the same order and rail
+budget as end-turn resolution. Arrivals defend, while failed departures stay
+available to defend or counterattack. Capital recalls require a funded rail
+move or an adjacent friendly march.
+
 When no land target is ready, the AI can stage eligible reinforcements along
 adjacent friendly provinces toward a target whose projected force can win and
 hold. It moves one leg per turn, keeps the planned front stationary, and

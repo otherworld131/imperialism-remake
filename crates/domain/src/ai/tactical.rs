@@ -184,15 +184,42 @@ pub(super) fn capital_reserve(
     }
 }
 
-/// Mandatory recalls are known before choosing an assault. The tactical pass
-/// queues these same orders, so a unit cannot count toward both objectives.
+/// A named hostile attack or landing needs the troops already defending its target.
+pub(super) fn under_attack(game: &GameState, owner: NationId, source: ProvinceId) -> bool {
+    game.transient
+        .pending_attacks
+        .iter()
+        .any(|&(attacker, target)| attacker != owner && target == source)
+        || game
+            .transient
+            .pending_landings
+            .iter()
+            .any(|&(attacker, target, _)| attacker != owner && target == source)
+        || game
+            .transient
+            .pending_moves
+            .iter()
+            .any(|&(attacker, _, target)| {
+                attacker != owner
+                    && target == source
+                    && game
+                        .world
+                        .diplomacy
+                        .get_relation(attacker, owner)
+                        .is_some_and(|r| r.at_war)
+            })
+}
+
+/// Mandatory recalls are known before choosing an assault. A recall uses
+/// uncommitted military rail or the next adjacent march toward the capital.
 pub(super) fn capital_defense_orders(
     game: &GameState,
     nation_id: NationId,
     threat: CapitalThreat,
     reserve: usize,
     unavailable: &std::collections::HashSet<UnitId>,
-) -> Vec<UnitId> {
+    movement: &crate::turn::processor::MilitaryMovement,
+) -> Vec<(UnitId, ProvinceId)> {
     if threat == CapitalThreat::Safe {
         return Vec::new();
     }
@@ -202,24 +229,42 @@ pub(super) fn capital_defense_orders(
         .military
         .army
         .iter()
-        .filter(|u| {
-            u.unit_type.can_move()
-                && game
-                    .transient
-                    .pending_moves
-                    .iter()
-                    .find(|(owner, id, _)| *owner == nation_id && *id == u.id)
-                    .map_or(u.position, |(_, _, dst)| *dst)
-                    == capital
-        })
+        .filter(|u| u.unit_type.can_move() && movement.position(u) == capital)
         .count();
     let deficit = reserve.saturating_sub(at_capital);
     if deficit == 0 {
         return Vec::new();
     }
+
+    let mut homeward = std::collections::HashMap::from([(capital, (0usize, capital))]);
+    let mut queue = std::collections::VecDeque::from([capital]);
+    while let Some(toward) = queue.pop_front() {
+        let distance = homeward[&toward].0;
+        let Some(province) = game.get_province(toward) else {
+            continue;
+        };
+        for hex in province.tiles.iter().flat_map(|t| t.neighbors()) {
+            let Some(pid) = game
+                .world
+                .hex_map
+                .get_tile(hex)
+                .and_then(|tile| tile.province_id)
+            else {
+                continue;
+            };
+            if nation.province_ids.contains(&pid)
+                && !under_attack(game, nation_id, pid)
+                && let std::collections::hash_map::Entry::Vacant(entry) = homeward.entry(pid)
+            {
+                entry.insert((distance + 1, toward));
+                queue.push_back(pid);
+            }
+        }
+    }
+
     let mut candidates = Vec::new();
-    for (order, &source) in nation.province_ids.iter().enumerate() {
-        if source == capital {
+    for &source in &nation.province_ids {
+        if source == capital || under_attack(game, nation_id, source) {
             continue;
         }
         let Some(province) = game.get_province(source) else {
@@ -234,7 +279,7 @@ pub(super) fn capital_defense_orders(
                     .hex_map
                     .get_tile(hex)
                     .and_then(|tile| tile.province_id)
-                    .and_then(|pid| game.get_province(pid))
+                    .and_then(|id| game.get_province(id))
                     .is_some_and(|p| {
                         game.world
                             .diplomacy
@@ -242,18 +287,39 @@ pub(super) fn capital_defense_orders(
                             .is_some_and(|r| r.at_war)
                     })
             });
+        let route = homeward.get(&source).copied();
         for u in nation.military.army.iter().filter(|u| {
             u.position == source && u.unit_type.can_move() && !unavailable.contains(&u.id)
         }) {
-            candidates.push((border, order, std::cmp::Reverse(u.health), u.id));
+            candidates.push((border, route, u));
         }
     }
-    candidates.sort_by_key(|&(border, order, hp, id)| (border, order, hp, id.0));
-    candidates
-        .into_iter()
-        .take(deficit)
-        .map(|(_, _, _, id)| id)
-        .collect()
+    candidates.sort_by_key(|(border, route, u)| {
+        (
+            *border,
+            route.map(|(distance, _)| distance).unwrap_or(usize::MAX),
+            std::cmp::Reverse(u.health),
+            u.id.0,
+        )
+    });
+    let mut rail = movement.rail_available(nation);
+    let mut recalls = Vec::new();
+    for (_, route, unit) in candidates {
+        let needed = crate::turn::processor::military_rail_cost(game, unit, unit.position, capital);
+        let destination = if needed <= rail {
+            rail -= needed;
+            capital
+        } else if let Some((_, next)) = route {
+            next
+        } else {
+            continue;
+        };
+        recalls.push((unit.id, destination));
+        if recalls.len() == deficit {
+            break;
+        }
+    }
+    recalls
 }
 
 /// Distribute the nation's field army each turn.
@@ -344,12 +410,10 @@ fn ai_distribute_field_army(
     };
 
     // Classify each owned province.
+    let mut capital_exposed = false;
     let mut border_provinces: Vec<ProvinceId> = Vec::new();
     let mut interior_provinces: Vec<ProvinceId> = Vec::new();
     for &pid in &owned_provinces {
-        if pid == capital_pid {
-            continue;
-        }
         let Some(prov) = game.get_province(pid) else {
             continue;
         };
@@ -362,7 +426,9 @@ fn ai_distribute_field_army(
                     .is_some_and(|npid| frontier_province_ids.contains(&npid))
             })
         });
-        if borders_frontier {
+        if pid == capital_pid {
+            capital_exposed = !enemies.is_empty() && borders_frontier;
+        } else if borders_frontier {
             border_provinces.push(pid);
         } else {
             interior_provinces.push(pid);
@@ -380,17 +446,34 @@ fn ai_distribute_field_army(
         .collect();
 
     // ── Phase A: concentrate toward capital when threatened ─────────
+    let movement = crate::turn::processor::project_military_movement(game);
     let defensive = capital_defense_orders(
         game,
         nation_id,
         threat,
         capital_reserve_target,
         &unavailable,
+        &movement,
     );
-    for uid in defensive {
+    // Lower-priority redeployments can outrank a recall when the engine sorts
+    // orders by firepower. Only spend the rail left after funded recalls.
+    let recall_cost: u32 = defensive
+        .iter()
+        .map(|(uid, destination)| {
+            let unit = nation
+                .military
+                .army
+                .iter()
+                .find(|u| u.id == *uid)
+                .expect("selected defender");
+            crate::turn::processor::military_rail_cost(game, unit, unit.position, *destination)
+        })
+        .sum();
+    let mut surplus_rail = (recall_cost > 0).then(|| movement.rail_available(nation) - recall_cost);
+    for (uid, destination) in defensive {
         game.transient
             .pending_moves
-            .push((nation_id, uid, capital_pid));
+            .push((nation_id, uid, destination));
         unavailable.insert(uid);
     }
 
@@ -542,7 +625,10 @@ fn ai_distribute_field_army(
     // with >1 stationed unit.
     let capital_is_destination = dest_priority.contains(&capital_pid);
     let mut spread_sources: Vec<(ProvinceId, usize)> = Vec::new();
-    if capital_surplus > 0 && !capital_is_destination {
+    if capital_surplus > 0
+        && !capital_is_destination
+        && (!capital_exposed || !our_pending_landings.is_empty())
+    {
         spread_sources.push((capital_pid, capital_surplus));
     }
     for &pid in &interior_provinces {
@@ -556,10 +642,9 @@ fn ai_distribute_field_army(
             spread_sources.push((pid, have - 1));
         }
     }
-    // In wartime, also drain over-stocked *non-chosen* border provinces
-    // toward the chosen Schwerpunkt: this is the core of the card —
-    // concentrate, don't disperse. Leave 1 unit behind as a tripwire.
-    if concentrate {
+    // A land front keeps its stationed defenders. Naval embarkation still
+    // concentrates surplus forces from unattacked coastal and border posts.
+    if concentrate && !our_pending_landings.is_empty() {
         for &pid in &border_provinces {
             if dest_priority.contains(&pid) {
                 continue;
@@ -570,7 +655,7 @@ fn ai_distribute_field_army(
             }
         }
     }
-
+    spread_sources.retain(|&(source, _)| !under_attack(game, nation_id, source));
     // Multi-hop staging: when a source is non-adjacent to its destination
     // (long rail haul, 5 freight cars per armament point), look for an
     // intermediate friendly province adjacent to BOTH source and destination.
@@ -650,9 +735,8 @@ fn ai_distribute_field_army(
                 .filter(|u| {
                     u.unit_type.can_move() && u.position == src_pid && !unavailable.contains(&u.id)
                 })
-                .max_by(|a, b| a.health.cmp(&b.health).then(b.id.0.cmp(&a.id.0)))
-                .map(|u| u.id);
-            let Some(uid) = candidate else {
+                .max_by(|a, b| a.health.cmp(&b.health).then(b.id.0.cmp(&a.id.0)));
+            let Some(unit) = candidate else {
                 break; // nothing left to move from this source
             };
             // Multi-hop: if the direct route would need rail and a friendly
@@ -662,10 +746,19 @@ fn ai_distribute_field_army(
                 .get(&(src_pid, dest_pid))
                 .copied()
                 .unwrap_or(dest_pid);
+            let uid = unit.id;
+            unavailable.insert(uid);
+            if let Some(rail) = &mut surplus_rail {
+                let cost =
+                    crate::turn::processor::military_rail_cost(game, unit, src_pid, actual_dest);
+                if cost > *rail {
+                    continue;
+                }
+                *rail -= cost;
+            }
             game.transient
                 .pending_moves
                 .push((nation_id, uid, actual_dest));
-            unavailable.insert(uid);
             remaining -= 1;
         }
     }
@@ -1276,8 +1369,8 @@ mod tests {
             ProvinceId(2), // stationed in AI province
         ));
 
-        // Add another province for the AI that is NOT a border province
-        let safe_tile = HexCoord::new(0, 5);
+        // Give the reserve a free march to the capital, outside the enemy border.
+        let safe_tile = HexCoord::new(0, 1);
         game.world.hex_map.set_tile(
             safe_tile,
             crate::map::tile::Tile::with_province(TerrainType::Grassland, ProvinceId(4)),
@@ -2283,6 +2376,15 @@ mod tests {
                 ProvinceId(4),
             ));
         }
+
+        // The six defenders are in disconnected provinces, so every recall
+        // must be funded by this turn's military rail capacity.
+        ai.economy.transport.freight_cars = ai
+            .military
+            .army
+            .iter()
+            .map(|unit| crate::economy::transport::unit_transport_size(unit) * 5)
+            .sum();
 
         let enemy = Nation::new(
             NationId(3),

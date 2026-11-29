@@ -2,6 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use domain::game_state::GameState;
+use domain::military::units::{ArmyUnit, ArmyUnitType};
+use domain::types::{NationId, NationType};
 use serde_json::Value;
 
 struct TestDirectory(PathBuf);
@@ -29,6 +32,126 @@ fn trace(path: &Path) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect()
+}
+
+fn adjacent_great_power_attack(game: &GameState) -> Option<(NationId, u32, NationId, u32)> {
+    for source in &game.world.provinces {
+        if game
+            .get_nation(source.owner)
+            .is_none_or(|nation| nation.nation_type != NationType::GreatPower)
+        {
+            continue;
+        }
+        for &coord in &source.tiles {
+            for neighbor in coord.neighbors() {
+                let Some(target_id) = game
+                    .world
+                    .hex_map
+                    .get_tile(neighbor)
+                    .and_then(|tile| tile.province_id)
+                else {
+                    continue;
+                };
+                let Some(target) = game.get_province(target_id) else {
+                    continue;
+                };
+                if game
+                    .get_nation(target.owner)
+                    .is_some_and(|nation| nation.nation_type == NationType::MinorNation)
+                {
+                    return Some((source.owner, source.id.0, target.owner, target.id.0));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn decision_trace_captures_a_controlled_land_battle() {
+    let dir = TestDirectory(std::env::temp_dir().join(format!(
+        "imperialism-batch-land-battle-{}",
+        std::process::id()
+    )));
+    fs::create_dir(&dir.0).unwrap();
+    let opening_path = dir.0.join("opening.save");
+    let output = batch(
+        &dir.0,
+        &[
+            "--batch-max-turns",
+            "2",
+            "--batch-save-opening",
+            "opening.save",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let mut game = infrastructure::persistence::load_game_with_data(
+        &opening_path,
+        infrastructure::data_loader::load_embedded_game_data(),
+    )
+    .unwrap();
+    let (attacker_id, source_id, defender_id, target_id) = adjacent_great_power_attack(&game)
+        .expect("observer map should have a Great Power/minor border");
+    game.world.diplomacy.declare_war(attacker_id, defender_id);
+    for _ in 0..24 {
+        let id = game.alloc_unit_id();
+        game.get_nation_mut(attacker_id)
+            .unwrap()
+            .military
+            .army
+            .push(ArmyUnit::new(
+                id,
+                ArmyUnitType::Guards,
+                attacker_id,
+                domain::types::ProvinceId(source_id),
+            ));
+    }
+    for _ in 0..4 {
+        let id = game.alloc_unit_id();
+        game.get_nation_mut(defender_id)
+            .unwrap()
+            .military
+            .army
+            .push(ArmyUnit::new(
+                id,
+                ArmyUnitType::Minutemen,
+                defender_id,
+                domain::types::ProvinceId(target_id),
+            ));
+    }
+    let battle_opening = dir.0.join("battle-opening.save");
+    infrastructure::persistence::save_game(&game, &battle_opening).unwrap();
+
+    let output = batch(
+        &dir.0,
+        &[
+            "--batch-opening",
+            "battle-opening.save",
+            "--batch-max-turns",
+            "1",
+            "--batch-trace",
+            "land-battle.jsonl",
+            "--batch-decisions",
+        ],
+    );
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let traced = trace(&dir.0.join("land-battle.jsonl"));
+    let battles = traced[1]["data"]["land_battles"].as_array().unwrap();
+    assert!(battles.iter().any(|battle| {
+        battle["attacker"] == attacker_id.0
+            && battle["province"] == target_id
+            && battle["attacker_won"].is_boolean()
+            && battle["final_owner"].is_number()
+    }));
 }
 
 #[test]

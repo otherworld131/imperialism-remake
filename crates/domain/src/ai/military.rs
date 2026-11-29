@@ -1107,15 +1107,26 @@ pub(crate) fn ai_military_strategy(
             .unwrap_or_default();
         let threat = super::tactical::capital_threat_level(game, nation_id);
         let reserve = super::tactical::capital_reserve(game, personality, threat);
-        let mut unavailable: std::collections::HashSet<_> = game
+        let movement = crate::turn::processor::project_military_movement(game);
+        let mut assigned: std::collections::HashSet<_> = game
             .transient
             .pending_moves
             .iter()
+            .filter(|(owner, _, _)| *owner == nation_id)
             .map(|(_, id, _)| *id)
             .collect();
-        let recalls =
-            super::tactical::capital_defense_orders(game, nation_id, threat, reserve, &unavailable);
-        unavailable.extend(recalls);
+        let recalls = super::tactical::capital_defense_orders(
+            game, nation_id, threat, reserve, &assigned, &movement,
+        );
+        let mut unavailable: std::collections::HashSet<_> = assigned
+            .iter()
+            .copied()
+            .filter(|id| movement.moved(*id))
+            .collect();
+        for (uid, _) in recalls {
+            assigned.insert(uid);
+            unavailable.insert(uid);
+        }
         for &enemy_id in &enemies {
             let enemy_is_gp = game
                 .get_nation(enemy_id)
@@ -1266,7 +1277,13 @@ pub(crate) fn ai_military_strategy(
                             n.military
                                 .army
                                 .iter()
-                                .filter(|u| u.position == prov.id)
+                                .filter(|u| {
+                                    if has_landing {
+                                        u.position == prov.id
+                                    } else {
+                                        movement.position(u) == prov.id
+                                    }
+                                })
                                 .cloned()
                                 .collect()
                         })
@@ -1359,7 +1376,7 @@ pub(crate) fn ai_military_strategy(
             let reserved = match candidate {
                 RankedTarget::Landing(cohort) => cohort.clone(),
                 RankedTarget::Land(target, units) => {
-                    if !target.durable(game, units, &unavailable, game.turn.0) {
+                    if !target.durable(game, units, &unavailable, &movement, game.turn.0) {
                         continue;
                     }
                     units.iter().map(|u| u.id).collect()
@@ -1385,12 +1402,12 @@ pub(crate) fn ai_military_strategy(
                 &enemies,
                 reserve,
                 rest_health_threshold,
-                &unavailable,
+                &assigned,
             );
             for (_, _, candidate) in candidates {
                 if let RankedTarget::Land(target, units) = candidate
                     && let Some(marches) =
-                        front.staging_marches(game, &target, &units, &unavailable)
+                        front.staging_marches(game, &target, &units, &unavailable, &movement)
                 {
                     let mut reserved: Vec<_> = units.iter().map(|u| u.id).collect();
                     for (uid, next) in marches {

@@ -6,7 +6,7 @@ use crate::military::{
     ArmyUnit, ArmyUnitType, BattleRole, CombatForce, StrengthCtx,
     combat::resolve_battle_with_config, force_strength,
 };
-use crate::turn::processor::{build_battle_config, defender_retreat_neighbors};
+use crate::turn::processor::{MilitaryMovement, build_battle_config, defender_retreat_neighbors};
 use crate::types::{NationId, ProvinceId};
 
 pub(super) enum RankedTarget {
@@ -74,6 +74,7 @@ impl LandTarget {
         game: &GameState,
         units: &[ArmyUnit],
         unavailable: &HashSet<UnitId>,
+        movement: &MilitaryMovement,
         battle_turn: u32,
     ) -> bool {
         if !units.iter().any(|u| u.effective_firepower() > 0.0)
@@ -139,20 +140,17 @@ impl LandTarget {
             .iter()
             .filter(|u| {
                 u.unit_type.can_move()
-                    && neighbors.contains(&u.position)
-                    && !unavailable.contains(&u.id)
+                    && neighbors.contains(&movement.position(u))
+                    && (battle_turn > game.turn.0 || !movement.moved(u.id))
             })
             .cloned()
             .collect();
         if assault.defender_retreated {
             // Every retreating field unit is placed in one of the adjacent
             // friendly provinces before the counterattack cohort is assembled.
-            counter.extend(
-                assault
-                    .defender_survivors
-                    .into_iter()
-                    .filter(|u| u.unit_type.can_move() && !unavailable.contains(&u.id)),
-            );
+            counter.extend(assault.defender_survivors.into_iter().filter(|u| {
+                u.unit_type.can_move() && (battle_turn > game.turn.0 || !movement.moved(u.id))
+            }));
         }
         if counter.is_empty() {
             return true;
@@ -240,6 +238,10 @@ impl LandFront {
             });
             adjacent.retain(|pid| nation.province_ids.contains(pid));
             graph.insert(source, adjacent);
+            // Troops facing another front or an incoming attack stay on defense.
+            if border || super::super::tactical::under_attack(game, owner, source) {
+                continue;
+            }
             let mut local: Vec<_> = nation
                 .military
                 .army
@@ -250,12 +252,11 @@ impl LandFront {
                 .collect();
             let required = if source == nation.capital_province_id {
                 reserve
-            } else if border
-                || !nation
-                    .military
-                    .army
-                    .iter()
-                    .any(|u| u.position == source && !u.unit_type.can_move() && u.is_alive())
+            } else if !nation
+                .military
+                .army
+                .iter()
+                .any(|u| u.position == source && !u.unit_type.can_move() && u.is_alive())
             {
                 1
             } else {
@@ -286,6 +287,7 @@ impl LandFront {
         target: &LandTarget,
         stationary: &[ArmyUnit],
         unavailable: &HashSet<UnitId>,
+        movement: &MilitaryMovement,
     ) -> Option<Vec<(UnitId, ProvinceId)>> {
         let mut routes = HashMap::new();
         let mut queue = VecDeque::new();
@@ -326,7 +328,7 @@ impl LandFront {
             projected.push(unit.clone());
             marches.push((unit.id, next));
             let battle_turn = game.turn.0.saturating_add(distance as u32);
-            if target.durable(game, &projected, unavailable, battle_turn) {
+            if target.durable(game, &projected, unavailable, movement, battle_turn) {
                 return Some(marches);
             }
         }

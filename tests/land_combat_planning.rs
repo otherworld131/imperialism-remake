@@ -19,6 +19,7 @@ const P27: ProvinceId = ProvinceId(27);
 const P20: ProvinceId = ProvinceId(20);
 const P21: ProvinceId = ProvinceId(21);
 const P28: ProvinceId = ProvinceId(28);
+const P29: ProvinceId = ProvinceId(29);
 
 fn custom_game(
     human_player: NationId,
@@ -39,6 +40,21 @@ fn custom_game(
     game.archive = GameArchive::default();
     game.transient = TransientState::default();
     game
+}
+
+fn add_province(game: &mut GameState, owner: NationId, id: ProvinceId, coord: HexCoord) {
+    game.world
+        .hex_map
+        .set_tile(coord, Tile::with_province(TerrainType::Grassland, id));
+    game.world.provinces.push(Province::new(
+        id,
+        format!("Province {}", id.0),
+        owner,
+        coord,
+        vec![coord],
+        3,
+    ));
+    game.get_nation_mut(owner).unwrap().add_province(id);
 }
 
 /// P25 and P27 are equally small adjacent targets. P25 can be retaken from
@@ -135,7 +151,7 @@ fn counterattack_game(human_player: NationId) -> GameState {
     game
 }
 
-fn two_hop_staging_game(threaten_capital: bool) -> GameState {
+fn two_hop_staging_game(threaten_capital: bool, capital_guards: u32) -> GameState {
     let mut coords = vec![
         (ProvinceId(1), HexCoord::new(12, 12), NationId(1)),
         (ProvinceId(2), HexCoord::new(0, 0), ATTACKER),
@@ -198,6 +214,8 @@ fn two_hop_staging_game(threaten_capital: bool) -> GameState {
             ATTACKER,
             ProvinceId(2),
         ));
+    }
+    for i in 0..capital_guards {
         attacker.military.army.push(ArmyUnit::new(
             UnitId(4100 + i),
             ArmyUnitType::Guards,
@@ -257,7 +275,7 @@ fn two_hop_staging_game(threaten_capital: bool) -> GameState {
 
 #[test]
 fn ai_stages_safe_reinforcements_from_two_hops_away() {
-    let mut game = two_hop_staging_game(false);
+    let mut game = two_hop_staging_game(false, 6);
 
     let first_session = begin_turn(&mut game);
     let staged_id = game
@@ -372,7 +390,7 @@ fn ai_stages_safe_reinforcements_from_two_hops_away() {
 
 #[test]
 fn ai_keeps_threatened_capital_reserve_while_staging_interior_units() {
-    let mut game = two_hop_staging_game(true);
+    let mut game = two_hop_staging_game(true, 6);
     let capital_units: Vec<_> = game
         .get_nation(ATTACKER)
         .unwrap()
@@ -415,6 +433,219 @@ fn ai_keeps_threatened_capital_reserve_while_staging_interior_units() {
         game.transient.pending_attacks
     );
     finish_turn(&mut game, session);
+}
+
+#[test]
+fn threatened_capital_without_rail_does_not_recall_distant_staging_force() {
+    let mut game = two_hop_staging_game(true, 2);
+    game.get_nation_mut(ATTACKER)
+        .unwrap()
+        .economy
+        .transport
+        .freight_cars = 0;
+
+    let first_session = begin_turn(&mut game);
+    let staged_id = game
+        .transient
+        .pending_moves
+        .iter()
+        .find(|(owner, id, dest)| {
+            *owner == ATTACKER
+                && *dest == P20
+                && game
+                    .get_nation(ATTACKER)
+                    .unwrap()
+                    .military
+                    .army
+                    .iter()
+                    .any(|unit| unit.id == *id && unit.position == ProvinceId(2))
+        })
+        .map(|(_, id, _)| *id)
+        .expect("interior force should continue staging while distant recall is impossible");
+    assert!(
+        !game
+            .transient
+            .pending_moves
+            .iter()
+            .any(|(owner, _, dest)| *owner == ATTACKER && *dest == ProvinceId(22)),
+        "without rail, distant units should not receive a futile capital recall; pending moves: {:?}; pending attacks: {:?}",
+        game.transient.pending_moves,
+        game.transient.pending_attacks
+    );
+    finish_turn(&mut game, first_session);
+
+    let second_session = begin_turn(&mut game);
+    assert!(
+        !game
+            .transient
+            .pending_moves
+            .iter()
+            .any(|(owner, _, dest)| *owner == ATTACKER && *dest == ProvinceId(22)),
+        "the next turn must also avoid the unavailable recall; pending moves: {:?}; pending attacks: {:?}",
+        game.transient.pending_moves,
+        game.transient.pending_attacks
+    );
+    assert!(
+        game.transient
+            .pending_moves
+            .contains(&(ATTACKER, staged_id, P21)),
+        "the first staged unit should keep advancing toward the front"
+    );
+    finish_turn(&mut game, second_session);
+}
+
+#[test]
+fn pending_enemy_reinforcements_are_included_in_target_forecast() {
+    let mut game = counterattack_game(NationId(1));
+    let incoming: Vec<_> = game
+        .get_nation(DEFENDER)
+        .unwrap()
+        .military
+        .army
+        .iter()
+        .filter(|unit| unit.unit_type == ArmyUnitType::Guards && unit.position == P26)
+        .map(|unit| unit.id)
+        .collect();
+    assert!(!incoming.is_empty());
+    game.transient
+        .pending_moves
+        .extend(incoming.iter().map(|&id| (DEFENDER, id, P25)));
+
+    let session = begin_turn(&mut game);
+
+    assert!(
+        !game.transient.pending_attacks.contains(&(ATTACKER, P25)),
+        "the queued defenders should make P25 an unsafe target; pending moves: {:?}; pending attacks: {:?}",
+        game.transient.pending_moves,
+        game.transient.pending_attacks
+    );
+    assert!(game.transient.pending_attacks.contains(&(ATTACKER, P27)));
+    let report = finish_turn(&mut game, session);
+
+    assert!(
+        !report.battles.iter().any(|battle| battle.province == P25),
+        "the planner should preserve P25 rather than fighting its arriving reserve"
+    );
+    assert!(incoming.iter().all(|id| {
+        game.get_nation(DEFENDER)
+            .unwrap()
+            .military
+            .army
+            .iter()
+            .any(|unit| unit.id == *id && unit.position == P25)
+    }));
+    assert_eq!(game.get_province(P25).unwrap().owner, DEFENDER);
+}
+
+#[test]
+fn blocked_rail_departure_keeps_defender_reserve_eligible_for_counterattack() {
+    let mut game = counterattack_game(NationId(1));
+    add_province(&mut game, DEFENDER, P29, HexCoord::new(8, 0));
+    game.get_nation_mut(DEFENDER)
+        .unwrap()
+        .economy
+        .transport
+        .freight_cars = 0;
+    let departing: Vec<_> = game
+        .get_nation(DEFENDER)
+        .unwrap()
+        .military
+        .army
+        .iter()
+        .filter(|unit| unit.unit_type == ArmyUnitType::Guards && unit.position == P26)
+        .map(|unit| unit.id)
+        .collect();
+    game.transient
+        .pending_moves
+        .extend(departing.iter().map(|&id| (DEFENDER, id, P29)));
+
+    let session = begin_turn(&mut game);
+
+    assert!(
+        !game.transient.pending_attacks.contains(&(ATTACKER, P25)),
+        "the blocked departure should leave P25 protected by the reserve; pending moves: {:?}; pending attacks: {:?}",
+        game.transient.pending_moves,
+        game.transient.pending_attacks
+    );
+    assert!(game.transient.pending_attacks.contains(&(ATTACKER, P27)));
+    let report = finish_turn(&mut game, session);
+
+    assert!(report.unit_movements.iter().any(|(owner, message)| {
+        *owner == DEFENDER && message.contains("rail move") && message.contains("blocked")
+    }));
+    assert!(departing.iter().all(|id| {
+        game.get_nation(DEFENDER)
+            .unwrap()
+            .military
+            .army
+            .iter()
+            .any(|unit| unit.id == *id && unit.position == P26)
+    }));
+    assert!(
+        !report.battles.iter().any(|battle| battle.province == P25),
+        "the vulnerable target should not be attacked while the blocked reserve remains"
+    );
+}
+
+#[test]
+fn staging_does_not_withdraw_from_a_source_under_hostile_attack() {
+    let mut game = two_hop_staging_game(false, 6);
+    add_province(&mut game, DEFENDER, P29, HexCoord::new(0, 1));
+    for i in 0..40 {
+        game.get_nation_mut(DEFENDER)
+            .unwrap()
+            .military
+            .army
+            .push(ArmyUnit::new(
+                UnitId(9000 + i),
+                ArmyUnitType::Minutemen,
+                DEFENDER,
+                P29,
+            ));
+    }
+    game.get_nation_mut(DEFENDER)
+        .unwrap()
+        .military
+        .army
+        .push(ArmyUnit::new(
+            UnitId(9100),
+            ArmyUnitType::Guards,
+            DEFENDER,
+            P29,
+        ));
+    game.transient
+        .pending_attacks
+        .push((DEFENDER, ProvinceId(2)));
+    let source_ids: Vec<_> = game
+        .get_nation(ATTACKER)
+        .unwrap()
+        .military
+        .army
+        .iter()
+        .filter(|unit| unit.position == ProvinceId(2))
+        .map(|unit| unit.id)
+        .collect();
+
+    let session = begin_turn(&mut game);
+
+    assert!(
+        !game
+            .transient
+            .pending_moves
+            .iter()
+            .any(|(owner, id, _)| { *owner == ATTACKER && source_ids.contains(id) }),
+        "units in the attacked source must stay to defend it; pending moves: {:?}; pending attacks: {:?}",
+        game.transient.pending_moves,
+        game.transient.pending_attacks
+    );
+    let report = finish_turn(&mut game, session);
+    assert_eq!(game.get_province(ProvinceId(2)).unwrap().owner, ATTACKER);
+    assert!(
+        report
+            .battles
+            .iter()
+            .any(|battle| { battle.attacker == DEFENDER && battle.province == ProvinceId(2) })
+    );
 }
 
 #[test]
