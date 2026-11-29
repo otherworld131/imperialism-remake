@@ -83,7 +83,7 @@ pub fn run_ai_turns(game: &mut GameState) -> Vec<AiAction> {
     // when choosing whether to queue a same-turn attack.
     military::ai_declare_wars(game, &ai_ids, &mut actions);
 
-    for nation_id in &ai_ids {
+    for (index, nation_id) in ai_ids.iter().enumerate() {
         if game.ai_debug {
             let name = game
                 .get_nation(*nation_id)
@@ -117,7 +117,8 @@ pub fn run_ai_turns(game: &mut GameState) -> Vec<AiAction> {
         // it above other spending categories. `ai_naval_strategy` below still
         // adds one extra build when the AI is outmatched at sea mid-war.
         naval::ai_naval_strategy(game, *nation_id, &mut actions);
-        let landing_cohort = military::ai_military_strategy(game, *nation_id, &mut actions);
+        let landing_cohort =
+            military::plan_military_strategy(game, *nation_id, &ai_ids[index + 1..]);
         tactical::ai_tactical_decisions_with_landing(
             game,
             *nation_id,

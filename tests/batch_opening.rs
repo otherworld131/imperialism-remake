@@ -4,6 +4,7 @@ use std::process::Command;
 
 use domain::game_state::GameState;
 use domain::military::units::{ArmyUnit, ArmyUnitType};
+use domain::turn::process_turn;
 use domain::types::{NationId, NationType};
 use serde_json::Value;
 
@@ -126,6 +127,7 @@ fn decision_trace_captures_a_controlled_land_battle() {
     }
     let battle_opening = dir.0.join("battle-opening.save");
     infrastructure::persistence::save_game(&game, &battle_opening).unwrap();
+    let expected_report = process_turn(&mut game);
 
     let output = batch(
         &dir.0,
@@ -146,12 +148,32 @@ fn decision_trace_captures_a_controlled_land_battle() {
     );
     let traced = trace(&dir.0.join("land-battle.jsonl"));
     let battles = traced[1]["data"]["land_battles"].as_array().unwrap();
-    assert!(battles.iter().any(|battle| {
-        battle["attacker"] == attacker_id.0
-            && battle["province"] == target_id
-            && battle["attacker_won"].is_boolean()
-            && battle["final_owner"].is_number()
-    }));
+    assert!(
+        !battles.is_empty(),
+        "the controlled turn should contain a land battle"
+    );
+    for battle in battles {
+        let province_id = domain::types::ProvinceId(battle["province"].as_u64().unwrap() as u32);
+        let final_owner = game.get_province(province_id).unwrap().owner.0;
+        assert_eq!(battle["final_owner"], final_owner);
+        let resolved = expected_report
+            .battles
+            .iter()
+            .find(|resolved| {
+                resolved.attacker.0 == battle["attacker"].as_u64().unwrap() as u32
+                    && resolved.defender.0 == battle["defender"].as_u64().unwrap() as u32
+                    && resolved.province.0 == province_id.0
+            })
+            .expect("trace entries should match the public end-turn battle report");
+        assert_eq!(battle["attacker_won"], resolved.attacker_won);
+        assert!(battle["attacker"].is_number());
+        assert!(battle["defender"].is_number());
+    }
+    assert!(
+        battles
+            .iter()
+            .any(|battle| battle["attacker"] == attacker_id.0)
+    );
 }
 
 #[test]

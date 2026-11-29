@@ -3276,6 +3276,8 @@ fn can_attack_province(
 /// has been spent in firepower order. Failed and no-op orders stay stationary.
 #[derive(Default)]
 pub(crate) struct MilitaryMovement {
+    upgraded: HashMap<crate::map::UnitId, ArmyUnit>,
+    recruits: HashMap<NationId, Vec<ArmyUnit>>,
     destinations: HashMap<crate::map::UnitId, ProvinceId>,
     remaining_rail: HashMap<NationId, u32>,
     orders: Vec<(NationId, crate::map::UnitId, ProvinceId, MilitaryMove)>,
@@ -3288,6 +3290,22 @@ enum MilitaryMove {
 }
 
 impl MilitaryMovement {
+    pub(crate) fn unit<'a>(&'a self, unit: &'a ArmyUnit) -> &'a ArmyUnit {
+        self.upgraded.get(&unit.id).unwrap_or(unit)
+    }
+
+    pub(crate) fn roster<'a>(
+        &'a self,
+        nation: &'a crate::nation::Nation,
+    ) -> impl Iterator<Item = &'a ArmyUnit> {
+        nation
+            .military
+            .army
+            .iter()
+            .map(|u| self.unit(u))
+            .chain(self.recruits.get(&nation.id).into_iter().flatten())
+    }
+
     pub(crate) fn position(&self, unit: &ArmyUnit) -> ProvinceId {
         self.destinations
             .get(&unit.id)
@@ -3322,32 +3340,81 @@ pub(crate) fn military_rail_cost(
     }
 }
 
-pub(crate) fn project_military_movement(game: &GameState) -> MilitaryMovement {
-    // AI planning precedes resolve_transport, which publishes this capacity
-    // to logistics.rail_total before military movement. Cars queued for
-    // construction are built after that snapshot.
-    plan_military_movement(game, |n| n.economy.transport.total_capacity())
+pub(crate) fn project_military_movement(
+    game: &GameState,
+    planner: NationId,
+    remaining_ai: &[NationId],
+) -> MilitaryMovement {
+    let mut forecast = MilitaryMovement::default();
+    let mut next_id = game.next_unit_id;
+    for nation in &game.world.nations {
+        let post_upgrade =
+            nation.diplomacy.ai_personality.is_some() && !nation.diplomacy.is_in_anarchy;
+        let passes = usize::from(remaining_ai.contains(&nation.id)) + usize::from(post_upgrade);
+        if passes > 0 && !nation.researched_techs.is_empty() {
+            for unit in &nation.military.army {
+                let mut kind = unit.unit_type;
+                for _ in 0..passes {
+                    let Some(upgrade) = field_upgrade(game, nation, kind) else {
+                        break;
+                    };
+                    kind = upgrade;
+                }
+                if kind != unit.unit_type {
+                    let mut upgraded = unit.clone();
+                    upgraded.unit_type = kind;
+                    upgraded.movement_remaining = kind.stats().movement;
+                    forecast.upgraded.insert(unit.id, upgraded);
+                }
+            }
+        }
+        if nation.id != planner && !nation.economy.pending_army_recruits.is_empty() {
+            // Production and trade settle before recruitment. Any buildable
+            // enemy order may be funded by then. Friendly attacks rely only
+            // on units that already exist.
+            let recruits = nation
+                .economy
+                .pending_army_recruits
+                .iter()
+                .filter_map(|order| {
+                    let kind = order.parse::<ArmyUnitType>().ok()?;
+                    if !kind.can_build() {
+                        return None;
+                    }
+                    let unit = ArmyUnit::new(
+                        crate::map::UnitId(next_id),
+                        kind,
+                        nation.id,
+                        nation.capital_province_id,
+                    );
+                    next_id += 1;
+                    Some(unit)
+                })
+                .collect();
+            forecast.recruits.insert(nation.id, recruits);
+        }
+    }
+    // resolve_transport publishes current car capacity before military movement.
+    plan_military_movement(game, forecast, |n| n.economy.transport.total_capacity())
 }
 
 fn plan_military_movement(
     game: &GameState,
+    mut result: MilitaryMovement,
     capacity: impl Fn(&crate::nation::Nation) -> u32,
 ) -> MilitaryMovement {
-    let mut result = MilitaryMovement {
-        remaining_rail: game
-            .world
-            .nations
-            .iter()
-            .map(|n| (n.id, capacity(n)))
-            .collect(),
-        ..MilitaryMovement::default()
-    };
+    result.remaining_rail = game
+        .world
+        .nations
+        .iter()
+        .map(|n| (n.id, capacity(n)))
+        .collect();
     let mut moves = game.transient.pending_moves.clone();
     moves.sort_by_cached_key(|&(owner, uid, _)| {
         let fp = game
             .get_nation(owner)
             .and_then(|n| n.military.army.iter().find(|u| u.id == uid))
-            .map_or(0, |u| u.unit_type.stats().firepower);
+            .map_or(0, |u| result.unit(u).unit_type.stats().firepower);
         (owner, std::cmp::Reverse(fp))
     });
     for (owner, uid, dest) in moves {
@@ -3367,6 +3434,7 @@ fn plan_military_movement(
             let Some(unit) = nation.military.army.iter().find(|u| u.id == uid) else {
                 continue;
             };
+            let unit = result.unit(unit);
             let source = result.position(unit);
             if !unit.unit_type.can_move() || source == dest {
                 continue;
@@ -3390,7 +3458,9 @@ fn resolve_military_movement(
     game: &mut GameState,
     report: &mut TurnReport,
 ) -> HashSet<crate::map::UnitId> {
-    let plan = plan_military_movement(game, |n| n.economy.logistics.rail_total);
+    let plan = plan_military_movement(game, MilitaryMovement::default(), |n| {
+        n.economy.logistics.rail_total
+    });
     game.transient.pending_moves.clear();
     for (nation_id, unit_id, dest_province_id, order) in plan.orders {
         let destination = game
@@ -6349,6 +6419,30 @@ fn resolve_voluntary_incorporations(game: &mut GameState, report: &mut TurnRepor
 /// - The nation has researched a tech whose name matches the required tech
 ///
 /// Player units are not auto-upgraded (player uses `upgrade <index>` command).
+/// Every field-unit upgrade in the roster has a research prerequisite. Fixed
+/// provincial garrisons keep their type when the mobile army modernizes.
+pub(crate) fn field_upgrade(
+    game: &GameState,
+    nation: &crate::nation::Nation,
+    kind: ArmyUnitType,
+) -> Option<ArmyUnitType> {
+    if kind.category() == crate::military::units::UnitCategory::Garrison {
+        return None;
+    }
+    let next = kind.upgrade_to()?;
+    let tech = next.required_tech()?;
+    nation
+        .researched_techs
+        .iter()
+        .any(|id| {
+            game.game_data
+                .tech_tree
+                .get(*id)
+                .is_some_and(|t| t.name == tech)
+        })
+        .then_some(next)
+}
+
 fn resolve_unit_upgrades(game: &mut GameState, report: &mut TurnReport) {
     let ai_nation_ids: Vec<NationId> = game
         .world
@@ -6364,33 +6458,15 @@ fn resolve_unit_upgrades(game: &mut GameState, report: &mut TurnReport) {
             None => continue,
         };
 
-        // Collect researched tech names for this nation
-        let researched_tech_names: Vec<String> = nation
-            .researched_techs
+        let upgrades: Vec<_> = nation
+            .military
+            .army
             .iter()
-            .filter_map(|tid| game.game_data.tech_tree.get(*tid))
-            .map(|t| t.name.clone())
+            .enumerate()
+            .filter_map(|(idx, u)| {
+                field_upgrade(game, nation, u.unit_type).map(|kind| (idx, u.unit_type, kind))
+            })
             .collect();
-
-        // Find upgrades to perform. Garrison units (Minutemen / Militia /
-        // Conscript / GarrisonArtillery) are persistent province defenders;
-        // auto-upgrading them would drain the Minutemen pool every turn and
-        // `regenerate_garrisons` would re-seed forever. Field-army units
-        // only.
-        let mut upgrades: Vec<(usize, ArmyUnitType, ArmyUnitType)> = Vec::new();
-        for (i, unit) in nation.military.army.iter().enumerate() {
-            if unit.unit_type.category() == crate::military::units::UnitCategory::Garrison {
-                continue;
-            }
-            if let Some(target_type) = unit.unit_type.upgrade_to()
-                && let Some(required_tech_name) = target_type.required_tech()
-                && researched_tech_names
-                    .iter()
-                    .any(|name| name == required_tech_name)
-            {
-                upgrades.push((i, unit.unit_type, target_type));
-            }
-        }
 
         // Apply upgrades (preserve medals, health)
         let nation = match game.world.nations.iter_mut().find(|n| n.id == *nation_id) {

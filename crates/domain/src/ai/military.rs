@@ -3,8 +3,7 @@
 mod land_campaign;
 use crate::game_state::GameState;
 #[cfg(test)]
-use crate::military::units::ArmyUnit;
-use crate::military::units::ArmyUnitType;
+use crate::military::units::{ArmyUnit, ArmyUnitType};
 use crate::types::*;
 use land_campaign::{LandFront, LandTarget, RankedTarget};
 
@@ -1033,17 +1032,22 @@ pub(crate) fn ai_declare_wars(
     }
 }
 
-/// Strategic military decisions for an AI nation.
-///
-/// - If at war and has >= 4 army units, queue an attack on the enemy's weakest province
-/// - Upgrade units when tech allows (call unit_type.upgrade_to(), check if prereq tech is researched)
-///
-/// Returns units reserved for a landing, land assault, or reinforcement march.
-/// War declaration is handled separately by `ai_declare_wars`.
-pub(crate) fn ai_military_strategy(
+#[cfg(test)]
+fn ai_military_strategy(
     game: &mut GameState,
     nation_id: NationId,
     _actions: &mut Vec<super::AiAction>,
+) -> Vec<crate::map::UnitId> {
+    plan_military_strategy(game, nation_id, &[])
+}
+
+/// Selects a durable assault or a feasible reinforcement march and returns
+/// the units that must remain available for it. Later AI powers still have
+/// their planning-time upgrade pass ahead of them.
+pub(super) fn plan_military_strategy(
+    game: &mut GameState,
+    nation_id: NationId,
+    remaining_ai: &[NationId],
 ) -> Vec<crate::map::UnitId> {
     // Phase 1: Upgrade units if possible
     ai_upgrade_units(game, nation_id);
@@ -1107,7 +1111,8 @@ pub(crate) fn ai_military_strategy(
             .unwrap_or_default();
         let threat = super::tactical::capital_threat_level(game, nation_id);
         let reserve = super::tactical::capital_reserve(game, personality, threat);
-        let movement = crate::turn::processor::project_military_movement(game);
+        let movement =
+            crate::turn::processor::project_military_movement(game, nation_id, remaining_ai);
         let mut assigned: std::collections::HashSet<_> = game
             .transient
             .pending_moves
@@ -1219,7 +1224,11 @@ pub(crate) fn ai_military_strategy(
                                     continue;
                                 }
                                 if adjacent_owned_pids.contains(&u.position) {
-                                    land.push(u.clone());
+                                    land.push(if has_landing {
+                                        u.clone()
+                                    } else {
+                                        movement.unit(u).clone()
+                                    });
                                 } else if has_landing {
                                     naval.push(u.clone());
                                 }
@@ -1274,18 +1283,20 @@ pub(crate) fn ai_military_strategy(
                     let their_units: Vec<crate::military::ArmyUnit> = game
                         .get_nation(enemy_id)
                         .map(|n| {
-                            n.military
-                                .army
-                                .iter()
-                                .filter(|u| {
-                                    if has_landing {
-                                        u.position == prov.id
-                                    } else {
-                                        movement.position(u) == prov.id
-                                    }
-                                })
-                                .cloned()
-                                .collect()
+                            if has_landing {
+                                n.military
+                                    .army
+                                    .iter()
+                                    .filter(|u| u.position == prov.id)
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                movement
+                                    .roster(n)
+                                    .filter(|u| movement.position(u) == prov.id)
+                                    .cloned()
+                                    .collect()
+                            }
                         })
                         .unwrap_or_default();
 
@@ -1438,39 +1449,16 @@ pub(crate) fn ai_military_strategy(
 /// Minutemen up to the cap, accumulating Conscripts without bound. Only
 /// field-army units (Infantry/Cavalry/Artillery/Special) auto-upgrade.
 fn ai_upgrade_units(game: &mut GameState, nation_id: NationId) {
-    use crate::military::units::UnitCategory;
-
-    let nation = match game.get_nation(nation_id) {
-        Some(n) => n,
-        None => return,
+    let Some(nation) = game.get_nation(nation_id) else {
+        return;
     };
-
-    let researched = nation.researched_techs.clone();
-
-    // Collect upgrade info: (index, new_type)
-    let upgrades: Vec<(usize, ArmyUnitType)> = nation
+    let upgrades: Vec<_> = nation
         .military
         .army
         .iter()
         .enumerate()
-        .filter_map(|(i, unit)| {
-            if unit.unit_type.category() == UnitCategory::Garrison {
-                return None;
-            }
-            unit.unit_type
-                .upgrade_to()
-                .and_then(|new_type| match new_type.required_tech() {
-                    Some(tech_name) => {
-                        let has_tech = game
-                            .game_data
-                            .tech_tree
-                            .all_techs()
-                            .iter()
-                            .any(|t| t.name == tech_name && researched.contains(&t.id));
-                        if has_tech { Some((i, new_type)) } else { None }
-                    }
-                    None => Some((i, new_type)),
-                })
+        .filter_map(|(idx, u)| {
+            crate::turn::processor::field_upgrade(game, nation, u.unit_type).map(|kind| (idx, kind))
         })
         .collect();
 

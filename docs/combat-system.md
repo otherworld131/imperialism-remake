@@ -258,7 +258,9 @@ When no land target is ready, the AI can stage eligible reinforcements along
 adjacent friendly provinces toward a target whose projected force can win and
 hold. It moves one leg per turn, keeps the planned front stationary, and
 rechecks the situation each turn. Capital reserves and exposed border posts
-remain protected. Naval landing selection follows its separate policy.
+remain protected. The personality's `interior_staging_reserve` sets how many
+mobile troops stay at an interior post without an immovable garrison. Naval
+landing selection follows its separate policy.
 
 ---
 

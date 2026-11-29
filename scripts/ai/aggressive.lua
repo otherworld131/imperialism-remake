@@ -105,6 +105,7 @@ aggressive = {
     fort_strategy = "offensive",
 
     -- Field-army distribution (cards #5, #9)
+    interior_staging_reserve = 1,      -- movable defenders kept at an ungarrisoned interior post
     capital_reserve_normal = 1,       -- aggressive: fewer units sit at capital
     capital_reserve_threatened = 5,
     max_redeploys_per_turn = 6,       -- push more units forward per turn

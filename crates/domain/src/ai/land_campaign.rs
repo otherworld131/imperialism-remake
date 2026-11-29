@@ -106,10 +106,8 @@ impl LandTarget {
         // The resolver pulls every stationary movable unit at the front, even
         // wounded units discounted by the AI's readiness gate.
         let eligible: HashSet<_> = units.iter().map(|u| u.id).collect();
-        let army = attacker
-            .military
-            .army
-            .iter()
+        let army = movement
+            .roster(attacker)
             .filter(|u| {
                 eligible.contains(&u.id)
                     || (u.unit_type.can_move()
@@ -134,10 +132,8 @@ impl LandTarget {
             return false;
         }
         let defender = game.get_nation(self.defender).expect("known defender");
-        let mut counter: Vec<_> = defender
-            .military
-            .army
-            .iter()
+        let mut counter: Vec<_> = movement
+            .roster(defender)
             .filter(|u| {
                 u.unit_type.can_move()
                     && neighbors.contains(&movement.position(u))
@@ -216,6 +212,12 @@ impl LandFront {
         unavailable: &HashSet<UnitId>,
     ) -> Self {
         let nation = game.get_nation(owner).expect("known attacker");
+        let personality = crate::ai::common::get_personality(game, owner);
+        let interior_reserve = crate::ai::lua_bridge::get_personality_config(game, personality)
+            .and_then(|cfg| cfg.interior_staging_reserve)
+            .unwrap_or_else(|| {
+                panic!("missing interior_staging_reserve for AI personality {personality:?}")
+            });
         let mut graph = HashMap::new();
         let mut can_transit = HashSet::new();
         let mut reinforcements = Vec::new();
@@ -258,7 +260,7 @@ impl LandFront {
                 .iter()
                 .any(|u| u.position == source && !u.unit_type.can_move() && u.is_alive())
             {
-                1
+                interior_reserve
             } else {
                 0
             };
@@ -325,7 +327,7 @@ impl LandFront {
         let mut projected = stationary.to_vec();
         let mut marches = Vec::new();
         for (distance, next, unit) in reachable {
-            projected.push(unit.clone());
+            projected.push(movement.unit(unit).clone());
             marches.push((unit.id, next));
             let battle_turn = game.turn.0.saturating_add(distance as u32);
             if target.durable(game, &projected, unavailable, movement, battle_turn) {

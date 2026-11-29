@@ -305,7 +305,12 @@ pub(super) fn capital_defense_orders(
     let mut rail = movement.rail_available(nation);
     let mut recalls = Vec::new();
     for (_, route, unit) in candidates {
-        let needed = crate::turn::processor::military_rail_cost(game, unit, unit.position, capital);
+        let needed = crate::turn::processor::military_rail_cost(
+            game,
+            movement.unit(unit),
+            unit.position,
+            capital,
+        );
         let destination = if needed <= rail {
             rail -= needed;
             capital
@@ -446,35 +451,46 @@ fn ai_distribute_field_army(
         .collect();
 
     // ── Phase A: concentrate toward capital when threatened ─────────
-    let movement = crate::turn::processor::project_military_movement(game);
-    let defensive = capital_defense_orders(
-        game,
-        nation_id,
-        threat,
-        capital_reserve_target,
-        &unavailable,
-        &movement,
-    );
-    // Lower-priority redeployments can outrank a recall when the engine sorts
-    // orders by firepower. Only spend the rail left after funded recalls.
-    let recall_cost: u32 = defensive
-        .iter()
-        .map(|(uid, destination)| {
-            let unit = nation
-                .military
-                .army
-                .iter()
-                .find(|u| u.id == *uid)
-                .expect("selected defender");
-            crate::turn::processor::military_rail_cost(game, unit, unit.position, *destination)
-        })
-        .sum();
-    let mut surplus_rail = (recall_cost > 0).then(|| movement.rail_available(nation) - recall_cost);
-    for (uid, destination) in defensive {
-        game.transient
-            .pending_moves
-            .push((nation_id, uid, destination));
-        unavailable.insert(uid);
+    let mut recall_rail = None;
+    if threat != CapitalThreat::Safe {
+        let movement = crate::turn::processor::project_military_movement(game, nation_id, &[]);
+        let defensive = capital_defense_orders(
+            game,
+            nation_id,
+            threat,
+            capital_reserve_target,
+            &unavailable,
+            &movement,
+        );
+        // Lower-priority redeployments can outrank a recall when the engine sorts
+        // orders by firepower. Only spend the rail left after funded recalls.
+        let recall_cost: u32 = defensive
+            .iter()
+            .map(|(uid, destination)| {
+                let unit = nation
+                    .military
+                    .army
+                    .iter()
+                    .find(|u| u.id == *uid)
+                    .expect("selected defender");
+                crate::turn::processor::military_rail_cost(
+                    game,
+                    movement.unit(unit),
+                    unit.position,
+                    *destination,
+                )
+            })
+            .sum();
+        if recall_cost > 0 {
+            let remaining = movement.rail_available(nation) - recall_cost;
+            recall_rail = Some((movement, remaining));
+        }
+        for (uid, destination) in defensive {
+            game.transient
+                .pending_moves
+                .push((nation_id, uid, destination));
+            unavailable.insert(uid);
+        }
     }
 
     // A planned land operation already assigned its marches and stationary cohort.
@@ -748,9 +764,13 @@ fn ai_distribute_field_army(
                 .unwrap_or(dest_pid);
             let uid = unit.id;
             unavailable.insert(uid);
-            if let Some(rail) = &mut surplus_rail {
-                let cost =
-                    crate::turn::processor::military_rail_cost(game, unit, src_pid, actual_dest);
+            if let Some((movement, rail)) = &mut recall_rail {
+                let cost = crate::turn::processor::military_rail_cost(
+                    game,
+                    movement.unit(unit),
+                    src_pid,
+                    actual_dest,
+                );
                 if cost > *rail {
                     continue;
                 }

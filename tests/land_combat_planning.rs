@@ -1,6 +1,7 @@
 //! End-turn regressions for AI land assaults and the counterattack that can
 //! immediately undo a capture.
 
+use domain::ai::AiPersonality;
 use domain::diplomacy::DiplomacyState;
 use domain::game_state::{GameArchive, GameState, TransientState, new_game};
 use domain::hex::HexCoord;
@@ -585,6 +586,112 @@ fn blocked_rail_departure_keeps_defender_reserve_eligible_for_counterattack() {
         !report.battles.iter().any(|battle| battle.province == P25),
         "the vulnerable target should not be attacked while the blocked reserve remains"
     );
+}
+
+fn upgrade_rail_cost_game(human_player: NationId) -> GameState {
+    let mut game = counterattack_game(human_player);
+    add_province(&mut game, DEFENDER, P29, HexCoord::new(8, 0));
+    let tech_id = game
+        .game_data
+        .tech_tree
+        .get_by_name("Breech-Loading Rifles")
+        .expect("fixture tech exists")
+        .id;
+    let defender = game.get_nation_mut(DEFENDER).unwrap();
+    defender.diplomacy.ai_personality = Some(AiPersonality::Balanced);
+    defender.research_tech(tech_id);
+    defender.economy.transport.freight_cars = 100;
+    for unit in &mut defender.military.army {
+        if unit.unit_type == ArmyUnitType::Guards && unit.position == P26 {
+            unit.unit_type = ArmyUnitType::Regulars;
+        }
+    }
+    let departing: Vec<_> = defender
+        .military
+        .army
+        .iter()
+        .filter(|unit| unit.unit_type == ArmyUnitType::Regulars && unit.position == P26)
+        .map(|unit| unit.id)
+        .collect();
+    game.transient
+        .pending_moves
+        .extend(departing.into_iter().map(|id| (DEFENDER, id, P29)));
+    game
+}
+
+#[test]
+fn projected_upgrade_rail_cost_keeps_defender_reserve_for_counterattack() {
+    let mut game = upgrade_rail_cost_game(NationId(1));
+
+    let session = begin_turn(&mut game);
+    assert!(game.transient.pending_attacks.contains(&(ATTACKER, P27)));
+    assert!(
+        !game.transient.pending_attacks.contains(&(ATTACKER, P25)),
+        "the forecast must keep the reserve at P26 when the pending upgrade doubles its rail cost"
+    );
+
+    let report = finish_turn(&mut game, session);
+    assert!(report.unit_upgrades.iter().any(|(nation, from, to)| {
+        *nation == DEFENDER && from == "Regulars" && to == "RifleInfantry"
+    }));
+    assert!(report.unit_movements.iter().any(|(owner, message)| {
+        *owner == DEFENDER && message.contains("rail move") && message.contains("blocked")
+    }));
+    assert!(
+        game.get_nation(DEFENDER)
+            .unwrap()
+            .military
+            .army
+            .iter()
+            .any(|unit| { unit.position == P26 && unit.unit_type == ArmyUnitType::RifleInfantry })
+    );
+}
+
+fn queued_capital_recruit_game(human_player: NationId) -> GameState {
+    let mut game = counterattack_game(human_player);
+    let defender = game.get_nation_mut(DEFENDER).unwrap();
+    defender
+        .military
+        .army
+        .retain(|unit| unit.position != P26 || unit.unit_type != ArmyUnitType::Guards);
+    defender.economy.treasury = Money::dollars(10_000);
+    defender.add_goods(GoodsType::Arms, 40);
+    defender.economy.labor.trained = 20;
+    defender.economy.pending_army_recruits = vec!["Guards".to_owned(); 20];
+    game
+}
+
+#[test]
+fn queued_capital_recruits_are_counted_as_same_turn_counterattack_reserve() {
+    let mut game = queued_capital_recruit_game(NationId(1));
+
+    let session = begin_turn(&mut game);
+    assert!(game.transient.pending_attacks.contains(&(ATTACKER, P27)));
+    assert!(
+        !game.transient.pending_attacks.contains(&(ATTACKER, P25)),
+        "the queued capital recruits should make P25 vulnerable to an immediate retake"
+    );
+    finish_turn(&mut game, session);
+    assert!(
+        game.get_nation(DEFENDER)
+            .unwrap()
+            .military
+            .army
+            .iter()
+            .any(|unit| unit.position == P26 && unit.unit_type == ArmyUnitType::Guards),
+        "funded recruits should resolve at the defender's capital before combat"
+    );
+
+    let mut control = queued_capital_recruit_game(ATTACKER);
+    control.transient.pending_attacks.push((ATTACKER, P25));
+    let report = process_turn(&mut control);
+    assert!(report.battles.iter().any(|battle| {
+        battle.attacker == ATTACKER && battle.province == P25 && battle.attacker_won
+    }));
+    assert!(report.battles.iter().any(|battle| {
+        battle.attacker == DEFENDER && battle.province == P25 && battle.attacker_won
+    }));
+    assert_eq!(control.get_province(P25).unwrap().owner, DEFENDER);
 }
 
 #[test]

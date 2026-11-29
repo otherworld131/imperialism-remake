@@ -101,6 +101,7 @@ economic = {
     fort_strategy = "border",
 
     -- Field-army distribution (cards #5, #9)
+    interior_staging_reserve = 1,      -- movable defenders kept at an ungarrisoned interior post
     capital_reserve_normal = 2,
     capital_reserve_threatened = 6,
     max_redeploys_per_turn = 4,

@@ -97,6 +97,7 @@ diplomatic = {
     fort_strategy = "capital",
 
     -- Field-army distribution (cards #5, #9)
+    interior_staging_reserve = 1,      -- movable defenders kept at an ungarrisoned interior post
     capital_reserve_normal = 3,       -- keeps more at capital
     capital_reserve_threatened = 8,   -- heavy garrison when threatened
     max_redeploys_per_turn = 3,

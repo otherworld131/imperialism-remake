@@ -1263,6 +1263,7 @@ pub struct LuaAiConfig {
 
     // Field-army distribution (cards #5, #9)
     pub capital_reserve_normal: Option<usize>,
+    pub interior_staging_reserve: Option<usize>,
     pub capital_reserve_threatened: Option<usize>,
     pub max_redeploys_per_turn: Option<usize>,
 
@@ -1404,6 +1405,7 @@ impl Default for LuaAiConfig {
             alliance_overcommit_penalty: None,
             treaty_personality_bias: None,
             capital_reserve_normal: None,
+            interior_staging_reserve: None,
             capital_reserve_threatened: None,
             max_redeploys_per_turn: None,
             retreat_prebattle_ratio: None,
@@ -1637,6 +1639,7 @@ impl LuaAiConfig {
 
         // Field-army distribution
         self.capital_reserve_normal = sanitize_opt_usize(self.capital_reserve_normal, 0, 50);
+        self.interior_staging_reserve = sanitize_opt_usize(self.interior_staging_reserve, 0, 50);
         self.capital_reserve_threatened =
             sanitize_opt_usize(self.capital_reserve_threatened, 0, 50);
         self.max_redeploys_per_turn = sanitize_opt_usize(self.max_redeploys_per_turn, 0, 50);
@@ -1828,6 +1831,7 @@ pub fn lua_get_config(engine: &LuaEngine, personality: AiPersonality) -> Option<
             treaty_personality_bias: table.get("treaty_personality_bias").ok(),
             // Field-army distribution (cards #5, #9)
             capital_reserve_normal: table.get::<usize>("capital_reserve_normal").ok(),
+            interior_staging_reserve: table.get::<usize>("interior_staging_reserve").ok(),
             capital_reserve_threatened: table.get::<usize>("capital_reserve_threatened").ok(),
             max_redeploys_per_turn: table.get::<usize>("max_redeploys_per_turn").ok(),
             // Retreat (card #18)
@@ -2324,6 +2328,7 @@ mod tests {
             alliance_overcommit_penalty: None,
             treaty_personality_bias: None,
             capital_reserve_normal: None,
+            interior_staging_reserve: None,
             capital_reserve_threatened: None,
             max_redeploys_per_turn: None,
             retreat_prebattle_ratio: None,
@@ -2447,6 +2452,7 @@ mod tests {
             alliance_overcommit_penalty: None,
             treaty_personality_bias: None,
             capital_reserve_normal: None,
+            interior_staging_reserve: None,
             capital_reserve_threatened: None,
             max_redeploys_per_turn: None,
             retreat_prebattle_ratio: None,
@@ -2609,6 +2615,7 @@ mod tests {
             alliance_overcommit_penalty: None,
             treaty_personality_bias: None,
             capital_reserve_normal: None,
+            interior_staging_reserve: None,
             capital_reserve_threatened: None,
             max_redeploys_per_turn: None,
             retreat_prebattle_ratio: None,

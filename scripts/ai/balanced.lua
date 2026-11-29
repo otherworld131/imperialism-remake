@@ -102,6 +102,7 @@ balanced = {
     fort_strategy = "border",
 
     -- Field-army distribution (cards #5, #9)
+    interior_staging_reserve = 1,      -- movable defenders kept at an ungarrisoned interior post
     capital_reserve_normal = 2,       -- units kept at capital when safe
     capital_reserve_threatened = 6,   -- units concentrated at capital under imminent threat
     max_redeploys_per_turn = 4,       -- cap on units moved per turn to prevent thrash
